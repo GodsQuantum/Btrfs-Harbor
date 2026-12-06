@@ -150,7 +150,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", required=True, type=pathlib.Path)
     parser.add_argument("--binary", default=BIN, type=pathlib.Path)
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     args = parser.parse_args()
+    def guest_args(*values, **kwargs):
+        command = make_guest(*values, **kwargs)
+        if args.accel == "kvm":
+            command[command.index("q35,accel=tcg")] = "q35,accel=kvm"
+            command[command.index("qemu64")] = "host"
+        return command
     iso, binary = args.iso.resolve(), args.binary.resolve()
     assert iso.is_file() and binary.is_file()
     with tempfile.TemporaryDirectory(prefix="harbor-smb-fault-") as tmp:
@@ -166,9 +173,9 @@ def main():
         paused = False
         with (s / "console.log").open("wb") as sf, (c / "console.log").open("wb") as cf:
             try:
-                server = start_guest(make_guest(s, iso, ",hostfwd=tcp:127.0.0.1:1445-:445", ram=768), sf)
+                server = start_guest(guest_args(s, iso, ",hostfwd=tcp:127.0.0.1:1445-:445", ram=768), sf)
                 guest_command(server, "server.sh", "SMB_SERVER_READY", 180)
-                client = start_guest(make_guest(c, iso, "", ram=1024), cf)
+                client = start_guest(guest_args(c, iso, "", ram=1024), cf)
                 guest_command(client, "boot.sh", "SMB_BASELINE_OK", 220)
                 os.kill(server.pid, signal.SIGSTOP)
                 paused = True
@@ -177,7 +184,10 @@ def main():
                 time.sleep(6)
                 os.kill(server.pid, signal.SIGCONT)
                 paused = False
-                client.expect(b"SMB_RECOVERY_DATA_MATCH", timeout=220)
+                outcome = client.expect([b"SMB_RECOVERY_DATA_MATCH",
+                                         rb"SMB_FAULT_TRANSFER_FAILED_[0-9]+", b"FIRST_DONE"], timeout=300)
+                if outcome != 0:
+                    raise RuntimeError("SMB pre-send recovery or verified restoration failed")
                 client.expect(b"FIRST_DONE", timeout=40)
                 client.expect(b"localhost:~#", timeout=20)
                 print("PASS SMB3 PRE-SEND OUTAGE AND RESTORE", flush=True)
@@ -202,7 +212,10 @@ def main():
                 time.sleep(6)
                 os.kill(server.pid, signal.SIGCONT)
                 paused = False
-                client.expect(b"SMB_MIDSTREAM_RECOVERED_AND_DATA_MATCH", timeout=240)
+                outcome = client.expect([b"SMB_MIDSTREAM_RECOVERED_AND_DATA_MATCH",
+                                         rb"SMB_MID_FAILED_[0-9]+", b"MID_DONE"], timeout=360)
+                if outcome != 0:
+                    raise RuntimeError("SMB midstream transfer or verified restoration failed")
                 client.expect(b"MID_DONE", timeout=40)
                 client.expect(b"localhost:~#", timeout=20)
                 print("PASS SMB3 SINGLE BTRFS PRODUCER PID", (c / "share/mid-producer-pids").read_text().strip(), flush=True)

@@ -129,7 +129,11 @@ impl<'a> IngestSession<'a> {
                 operation()
             })();
             match result {
-                Err(error) if self.remaining > 0 && is_transient(&error) => {
+                Err(error)
+                    if self.remaining > 0
+                        && (is_transient(&error)
+                            || error.downcast_ref::<TemporaryCreateCollision>().is_some()) =>
+                {
                     // A stale network lease cannot establish exclusion.
                     // Reopen and recheck identity before retrying; final
                     // readback checks every earlier chunk under the new lease.
@@ -212,7 +216,8 @@ fn open_regular(path: &Path) -> Result<File> {
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error()).context("read regular repository file");
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("read regular repository file {}", path.display()));
     }
     let file = unsafe { File::from_raw_fd(fd) };
     ensure!(file.metadata()?.is_file(), "not regular file");
@@ -260,10 +265,71 @@ fn ensure_subdir(parent: &Path, name: &str) -> Result<()> {
     dir.sync_all()?;
     Ok(())
 }
+// An exclusive create whose acknowledgement was lost may return EEXIST on
+// SMB/NFS replay. Only a collision at our random, unpublished temporary name
+// is eligible for retry; never classify arbitrary EEXIST as a network error.
+#[derive(Debug)]
+struct TemporaryCreateCollision;
+impl std::fmt::Display for TemporaryCreateCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("exclusive CAS temporary create collided; retry with a fresh name")
+    }
+}
+
 fn write_unique(directory: &Path, name: &str, content: &[u8]) -> Result<bool> {
+    write_unique_named(
+        directory,
+        name,
+        content,
+        &format!(".harbor-temp-{}", Uuid::new_v4()),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    HardLink,
+    RenameNoReplace,
+}
+
+fn publication_for_magic(kind: u32) -> Publication {
+    // Linux magic.h: SMB_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC.
+    // Avoid a second pathname/automount probe: inspect the pinned directory.
+    match kind {
+        0x517b | 0xff534d42 | 0xfe534d42 => Publication::RenameNoReplace,
+        _ => Publication::HardLink,
+    }
+}
+
+fn publication_for_directory(dir: &File) -> Result<Publication> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error()).context("inspect publication filesystem");
+    }
+    Ok(publication_for_magic(
+        unsafe { stat.assume_init() }.f_type as u32,
+    ))
+}
+
+fn write_unique_named(
+    directory: &Path,
+    name: &str,
+    content: &[u8],
+    temp_name: &str,
+) -> Result<bool> {
     let dir = checked_dir_open(directory)?;
+    let publication = publication_for_directory(&dir)?;
+    write_unique_pinned(&dir, name, content, temp_name, publication)
+}
+
+fn write_unique_pinned(
+    dir: &File,
+    name: &str,
+    content: &[u8],
+    temp_name: &str,
+    publication: Publication,
+) -> Result<bool> {
     let dest = CString::new(name)?;
-    let temporary = CString::new(format!(".harbor-temp-{}", Uuid::new_v4()))?;
+    let temporary = CString::new(temp_name)?;
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -273,33 +339,83 @@ fn write_unique(directory: &Path, name: &str, content: &[u8]) -> Result<bool> {
         )
     };
     if fd < 0 {
-        return Err(io::Error::last_os_error()).context("create CAS temporary object");
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            // We cannot prove ownership of the ambiguous path. Never open,
+            // truncate, publish or unlink it. IngestSession drops its lease,
+            // rechecks the mount/repository and retries with a new UUID.
+            return Err(error).context(TemporaryCreateCollision);
+        }
+        return Err(error).context("create CAS temporary object");
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
+    let written = file.write_all(content).and_then(|_| file.sync_all());
+    // Close before publishing. In particular, do not introduce a second
+    // pathname to an open/leased SMB inode (Linux CIFS hard-link EINVAL).
+    drop(file);
+    let mut renamed = false;
     let result = (|| -> Result<bool> {
-        file.write_all(content)?;
-        file.sync_all()?;
+        written?;
         let rc = unsafe {
-            libc::linkat(
-                dir.as_raw_fd(),
-                temporary.as_ptr(),
-                dir.as_raw_fd(),
-                dest.as_ptr(),
-                0,
-            )
+            match publication {
+                Publication::HardLink => libc::linkat(
+                    dir.as_raw_fd(),
+                    temporary.as_ptr(),
+                    dir.as_raw_fd(),
+                    dest.as_ptr(),
+                    0,
+                ) as libc::c_long,
+                Publication::RenameNoReplace => libc::syscall(
+                    libc::SYS_renameat2,
+                    dir.as_raw_fd(),
+                    temporary.as_ptr(),
+                    dir.as_raw_fd(),
+                    dest.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                ),
+            }
         };
         if rc < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::AlreadyExists {
                 return Ok(false);
             }
-            return Err(error).context("publish immutable CAS object");
+            // An acknowledged replay may find the temporary name gone.
+            // If the destination exists, return the existing-object path:
+            // the caller still validates its full content/identity.
+            if publication == Publication::RenameNoReplace
+                && error.kind() == io::ErrorKind::NotFound
+            {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                let exists = unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        dest.as_ptr(),
+                        stat.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0;
+                if exists {
+                    dir.sync_all()?;
+                    return Ok(false);
+                }
+            }
+            return Err(error).with_context(|| match publication {
+                Publication::HardLink => "publish immutable CAS object via hard link",
+                Publication::RenameNoReplace => {
+                    "publish immutable CAS object via atomic no-replace rename"
+                }
+            });
         }
+        renamed = publication == Publication::RenameNoReplace;
         dir.sync_all()?;
         Ok(true)
     })();
-    drop(file);
-    let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), temporary.as_ptr(), 0) };
+    // A successful rename consumed the temporary name. Never unlink the
+    // destination or fall back to a replacing rename.
+    if !renamed {
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), temporary.as_ptr(), 0) };
+    }
     result
 }
 fn checked_real_directory(path: &Path) -> Result<()> {
@@ -592,8 +708,10 @@ impl Repository {
     }
 
     // Include legacy manifests and all machine manifests in every inventory.
-    // Unknown entries fail closed so GC never misses a live reference.
-    fn manifest_inventory(&self) -> Result<Vec<String>> {
+    // Only the read-only list may skip our exact reserved temporary namespace.
+    // GC still fails closed, including on abandoned temporary files, until
+    // an administrator has established that no writer owns them.
+    fn manifest_inventory(&self, list_only: bool) -> Result<Vec<String>> {
         self.guard()?;
         let mut found = Vec::new();
         let mut scan = |directory: &Path, machine: Option<&str>| -> Result<()> {
@@ -604,9 +722,22 @@ impl Repository {
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow!("non-UTF8 manifest"))?;
+                if let Some(raw) = file.strip_prefix(".harbor-temp-") {
+                    let reserved = Uuid::parse_str(raw)
+                        .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == raw);
+                    if reserved && list_only {
+                        ensure!(
+                            entry.file_type()?.is_file(),
+                            "unsafe temporary manifest entry"
+                        );
+                        // Not a published archive: safe to omit from listing,
+                        // but never reclaim an ambiguous temporary here.
+                        continue;
+                    }
+                }
                 let archive = file
                     .strip_suffix(".json")
-                    .ok_or_else(|| anyhow!("unexpected manifest file"))?;
+                    .ok_or_else(|| anyhow!("unexpected manifest file; inspect unpublished temporary files with all writers stopped"))?;
                 ensure!(safe_name(archive), "unsafe manifest filename");
                 ensure!(found.len() < 10_000, "manifest inventory limit exceeded");
                 found.push(match machine {
@@ -640,7 +771,7 @@ impl Repository {
 
     pub fn list_archives(&self) -> Result<Vec<ArchiveInfo>> {
         let mut results = Vec::new();
-        for name in self.manifest_inventory()? {
+        for name in self.manifest_inventory(true)? {
             let manifest = self.load_manifest(&name)?;
             results.push(ArchiveInfo {
                 name,
@@ -655,7 +786,7 @@ impl Repository {
 
     fn all_manifests(&self) -> Result<BTreeMap<String, Manifest>> {
         let mut found = BTreeMap::new();
-        for name in self.manifest_inventory()? {
+        for name in self.manifest_inventory(false)? {
             let manifest = self.load_manifest(&name)?;
             found.insert(name, manifest);
         }
@@ -1317,6 +1448,120 @@ mod network_manifest_tests {
             repo.recover_into(&name, &mut restored).unwrap();
             assert_eq!(restored, input);
         }
+    }
+
+    #[test]
+    fn smb_filesystem_selects_atomic_no_replace_not_hardlink() {
+        for magic in [0x517b, 0xff534d42, 0xfe534d42] {
+            assert_eq!(publication_for_magic(magic), Publication::RenameNoReplace);
+        }
+        for magic in [0x6969, 0x9123683e, 0xef53, 0x01021994] {
+            assert_eq!(publication_for_magic(magic), Publication::HardLink);
+        }
+    }
+
+    #[test]
+    fn atomic_rename_preserves_existing_destination_and_ambiguous_temp() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = checked_dir_open(temp.path()).unwrap();
+        let name = "object.zst";
+        let first = format!(".harbor-temp-{}", Uuid::new_v4());
+        let next = format!(".harbor-temp-{}", Uuid::new_v4());
+        let collision = format!(".harbor-temp-{}", Uuid::new_v4());
+        let publish = |bytes: &[u8], scratch: &str| {
+            write_unique_pinned(&dir, name, bytes, scratch, Publication::RenameNoReplace)
+        };
+        assert!(publish(b"immutable payload", &first).unwrap());
+        assert!(!temp.path().join(&first).exists());
+        assert!(!publish(b"other content", &next).unwrap());
+        assert!(!temp.path().join(&next).exists());
+        fs::write(temp.path().join(&collision), b"unowned").unwrap();
+        let error = publish(b"other content", &collision).unwrap_err();
+        assert!(error.downcast_ref::<TemporaryCreateCollision>().is_some());
+        assert_eq!(fs::read(temp.path().join(&collision)).unwrap(), b"unowned");
+        assert_eq!(
+            fs::read(temp.path().join(name)).unwrap(),
+            b"immutable payload"
+        );
+    }
+
+    #[test]
+    fn ambiguous_exclusive_create_retries_new_name_under_a_fresh_lease() {
+        use std::cell::Cell;
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::initialize(temp.path()).unwrap();
+        let dir = temp.path().join("manifests");
+        let collision = format!(".harbor-temp-{}", Uuid::new_v4());
+        let collision_path = dir.join(&collision);
+        fs::write(&collision_path, b"unowned existing file").unwrap();
+        let error = write_unique_named(&dir, "archive.json", b"new", &collision).unwrap_err();
+        assert!(error.downcast_ref::<TemporaryCreateCollision>().is_some());
+        assert!(
+            !is_transient(&error),
+            "EEXIST must not become globally transient"
+        );
+        assert!(!dir.join("archive.json").exists());
+        let gates = Cell::new(0);
+        let attempts = Cell::new(0);
+        let mut gate = || {
+            gates.set(gates.get() + 1);
+            Ok(())
+        };
+        let mut waits = Vec::new();
+        let mut wait = |seconds| waits.push(seconds);
+        let mut session = IngestSession::new(2, &mut gate, &mut wait);
+        let published = session
+            .run(&repo, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    write_unique_named(&dir, "archive.json", b"new", &collision)
+                } else {
+                    write_unique(&dir, "archive.json", b"new")
+                }
+            })
+            .unwrap();
+        assert!(published);
+        assert_eq!(session.retries, 1);
+        assert_eq!(gates.get(), 2);
+        drop(session);
+        assert_eq!(waits, vec![1]);
+        assert_eq!(fs::read(&collision_path).unwrap(), b"unowned existing file");
+        assert_eq!(fs::read(dir.join("archive.json")).unwrap(), b"new");
+        assert!(!write_unique(&dir, "archive.json", b"replacement").unwrap());
+        assert_eq!(fs::read(dir.join("archive.json")).unwrap(), b"new");
+
+        let mut gate = || Ok(());
+        let mut wait = |_| panic!("unrelated EEXIST must fail immediately");
+        let mut session = IngestSession::new(2, &mut gate, &mut wait);
+        assert!(
+            session
+                .run::<()>(&repo, || Err(
+                    io::Error::from_raw_os_error(libc::EEXIST).into()
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn abandoned_manifest_temp_does_not_hide_committed_archives_or_relax_gc() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::initialize(temp.path()).unwrap();
+        repo.ingest("safe", &b"verified"[..], || true).unwrap();
+        let dir = temp.path().join("manifests");
+        let name = format!(".harbor-temp-{}", Uuid::new_v4());
+        let path = dir.join(name);
+        fs::write(&path, b"incomplete uncommitted record").unwrap();
+        assert_eq!(repo.list_archives().unwrap().len(), 1);
+        assert_eq!(repo.verify("safe").unwrap(), 8);
+        assert!(repo.gc_preview(&[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"incomplete uncommitted record");
+        fs::remove_file(&path).unwrap();
+        symlink(temp.path().join(".harbor-repo-id"), &path).unwrap();
+        assert!(repo.list_archives().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(dir.join(".harbor-temp-unknown"), b"unexpected").unwrap();
+        assert!(repo.list_archives().is_err());
     }
 
     #[test]

@@ -73,3 +73,28 @@ The option is off by default. A failed or interrupted transfer must not shut dow
 ## Contextual KDE system tray
 
 The unprivileged Harbor tray registers an icon **only while a backup is active and the Harbor GUI has been closed**. It stays hidden when idle or while the Harbor GUI is open, and hides again when the job ends. Closing or hiding the tray never cancels a systemd-managed backup.
+
+## Interrupted transfers and temporary repository files
+
+For the resilience candidate, a short network interruption can suspend the same
+live Btrfs producer while Harbor retries repository I/O with bounded backpressure.
+After the producer is lost or the workstation reboots, explicit resumption must
+regenerate the stream; existing verified CAS chunks can reduce writes, not source
+reads. No manual backup is automatically restarted at boot. Scheduled jobs use
+the configured night window and do not catch up outside it.
+
+An ambiguous exclusive temporary-file creation during reconnection is retried
+with a new random name and a fresh repository lease. Harbor does not overwrite
+or automatically delete an entry whose ownership is uncertain. Read-only
+archive listing ignores only regular files in the exact reserved temporary
+manifest namespace. These are not committed backups. GC fails closed when
+unexpected entries exist; destructive network GC remains disabled. If a
+rollback reader or GC reports such an entry, stop all writers and have the
+repository administrator inspect it before any cleanup. Do not remove
+committed manifests or referenced objects.
+
+On SMB, Harbor uses the Linux atomic no-replace rename operation to publish
+objects and manifests without introducing a second hard-linked pathname.
+NFS/local publication continues to use the established hard-link mechanism.
+The SMB server/filesystem must support atomic no-replace rename; Harbor never
+falls back to an overwriting rename.

@@ -74,3 +74,30 @@ Les deux réglages sont **désactivés par défaut**. Un arrêt reste une opéra
 ## Icône système contextuelle (KDE)
 
 L’icône Harbor reste **masquée au repos** et **lorsque sa fenêtre est ouverte**. Elle devient visible automatiquement lorsque **la fenêtre Harbor est fermée alors qu’une sauvegarde s’exécute toujours en arrière-plan**, puis disparaît après le transfert. Le démon tray garde sa petite boucle de surveillance (2,5 secondes) sans lancer ni interrompre de sauvegarde. L’action « Masquer l’icône (sauvegarde maintenue) » ne supprime aucun transfert.
+
+## Transferts interrompus et fichiers temporaires du dépôt
+
+Dans le candidat de résilience, une courte interruption réseau peut suspendre le
+même producteur Btrfs vivant pendant les nouvelles tentatives I/O, avec une
+contre-pression bornée. Après perte du producteur ou redémarrage du poste, la
+reprise explicite doit régénérer le flux : les blocs CAS vérifiés déjà présents
+réduisent les écritures, pas les lectures à la source. Une sauvegarde manuelle ne
+redémarre pas automatiquement au boot. Les tâches planifiées respectent la
+fenêtre nocturne configurée, sans rattrapage hors fenêtre.
+
+Une création exclusive ambiguë de fichier temporaire lors d'une reconnexion
+est retentée avec un nouveau nom aléatoire et un verrou de dépôt réacquis.
+Harbor n'écrase ni ne supprime automatiquement une entrée dont la propriété
+n'est pas certaine. La liste en lecture seule ignore exclusivement les fichiers
+ordinaires du namespace temporaire réservé aux manifestes : ce ne sont pas
+des archives validées. Le GC refuse les entrées inattendues et le GC destructif
+réseau reste interdit. Si un ancien lecteur ou le GC signale une telle entrée,
+arrêter tous les producteurs et demander à l'administrateur du dépôt de
+l'inspecter avant tout nettoyage. Ne pas supprimer de manifeste validé ni de
+bloc référencé.
+
+Sur SMB, Harbor publie les objets et manifestes par renommage atomique sans
+écrasement, sans introduire un deuxième lien physique. NFS et le stockage local
+conservent leur mécanisme de publication par lien physique. Le système de
+fichiers SMB doit prendre en charge le renommage atomique sans écrasement ;
+Harbor n'utilise jamais un renommage qui remplacerait une archive existante.

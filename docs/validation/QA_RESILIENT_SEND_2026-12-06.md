@@ -142,3 +142,92 @@ with unique evidence artifacts. They still use the same pinned Alpine ISO,
 the exact static candidate binary and the original test commands. This
 reduces the serial critical path without dropping failure coverage. A
 failed scenario does not suppress results from the other five.
+
+## Follow-up: revision 4, ambiguous exclusive-create collision
+
+Revision 3 certification (e7c4c3b, runs 47638703235 / 47638703218)
+finished with 16/17 successful jobs, including the three abrupt guest
+power losses, NFSv4, multimachine and all native packages. The SMB3 job
+passed pre-send interruption and restore but failed during mid-stream
+server freeze with Linux EEXIST at exclusive creation of a temporary
+CAS object. The subsequent pexpect timeout obscured the already reported
+transfer failure.
+
+The SMB2 CREATE specification defines exclusive creation and replay
+behavior:
+[CREATE request](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997),
+[CREATE response](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/f86b973b-2a01-484d-901f-6788ca53b980),
+[network disconnect](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/ae543f57-d993-4905-bce0-3cfc446c1fbb).
+An acknowledgement lost after exclusive create is a plausible explanation;
+no wire-level trace proves the exact kernel/server interaction.
+
+The repair classifies only EEXIST from creation of the random unpublished
+temporary name as a retryable collision. The existing bounded ingest
+session relinquishes its lease, revalidates the mount and repository,
+reacquires the lease, and creates a fresh UUID-named temporary file.
+It never opens, truncates, publishes or removes the ambiguous pathname.
+Other EEXIST failures remain permanent; existing immutable destination
+objects and manifests retain their original comparison checks. No
+producer replay, new format, global EEXIST exception or unsafe cleanup.
+A read-only archive listing tolerates exact canonical UUIDv4 regular
+temporary manifest files only; invalid names, symlinks and other
+unexpected entries still fail closed. GC remains strict, including on
+abandoned temporary entries; older listing clients may need a reviewed
+offline cleanup before listing works if such an entry exists.
+
+Deterministic tests exercise actual exclusive-create EEXIST, revalidation
+and a fresh lease, bounded retry, unchanged collision content, no
+destination overwrite, unrelated EEXIST fail-closed, and read-only
+listing versus GC and symlinks. Local Rust tests: 66/66; Clippy strict
+passes. The SMB guest harness now fails immediately on an explicit
+failure marker rather than waiting for a success marker that cannot
+arrive. An optional KVM accelerator is available for the disposable
+local harness; the CI default remains TCG.
+
+### SMB lease-safe publication
+
+The first revision-4 SMB KVM test got past exclusive create and read
+the complete 134,264,602-byte stream but failed during mandatory object
+readback with EINVAL from openat. Its manifest remained unpublished.
+A directly relevant upstream Linux CIFS patch from 2026-11-11 describes
+[hard-link open EINVAL due to inode lease keys and pathname identity](https://lore-kernel.gnuweeb.org/linux-cifs/CAKYAXd8rY5K-s965GYKDC3WFw-a4nSBV_GL1Oy15%3DQ4MGEw7Qw%40mail.gmail.com/T/).
+This is a plausible matching cause, not a wire-trace diagnosis of this
+specific failure. Linux has supported [RENAME_NOREPLACE on CIFS](https://man7.org/linux/man-pages/man2/renameat2.2.html)
+since 3.17.
+
+Publication now selects native no-replace rename for SMB/CIFS (kernel
+filesystem magic from the pinned directory descriptor), keeping the
+established hard-link path for NFS and local filesystems. It closes the
+written, synced temporary file before publication. It never uses a
+replacing rename. Existing destinations take the existing verification
+path, including a possible ENOENT replay where the destination already
+exists. The entire digest/readback and directory sync contracts remain
+in place. No mount option changes or custom kernel are required.
+An unsupported atomic SMB rename fails closed. This adds a filesystem
+identification syscall to publication; its incremental cost on high
+latency NFS has not yet been measured.
+
+The final revision-4 local Rust suite is 68/68 with strict Clippy and
+formatting clean. New tests select the publication primitive by filesystem
+magic, exercise actual atomic no-replace rename, and verify that both
+committed content and ambiguous temporary files stay unchanged.
+
+Final revision-4 SMB3.1.1 validation: PASS with two disposable Alpine
+KVM guests and the original cache=none, soft, echo_interval=1 mount
+settings. The pre-send outage and mid-stream six-second server freeze
+after three new objects both passed native verification and restore.
+The mid-stream test consumed 134,264,602 bytes, published 27 new
+objects, recorded exactly one Btrfs producer PID (2080), and returned
+stream SHA-256
+`0eaec195b0f2f643b81d77e0e5b46e7656ba8c1c1dc2bf6f5225a67bda60c493`.
+The kernel absorbed the mid-stream interruption with zero application
+retries in this run. The deterministic exclusive-create tests, not this
+particular outage, establish the application's collision-retry branch.
+Both guests were powered off and cleaned up. Candidate static binary
+SHA-256:
+`b21a5e0d7beabdeba08ecc710ca07864325fb732e33138f744388a67361525c1`.
+
+Other local results: 189/189 Python, 8/8 CTest, preview DEB revision 4
+built, real published v1.0.0-1 backend registry reader and candidate
+reader passed prepare/check/check rollback compatibility. Native
+packages and the final full CI must be qualified on this exact revision.

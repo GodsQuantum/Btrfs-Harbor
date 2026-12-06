@@ -1,5 +1,7 @@
-## Unreleased — resilience / native package revision 3
+## Unreleased — resilience / native package revision 4
 
+- Publish SMB objects and manifests using atomic no-replace rename rather than hard links, avoiding CIFS lease conflicts on affected kernels; preserve the NFS/local publication mechanism.
+- Retry ambiguous exclusive CAS temporary-file creation using a new name and a freshly checked repository lease; never overwrite or delete the ambiguous entry. Read-only listing ignores only valid reserved regular temporary manifest names; destructive GC remains fail-closed.
 - Keep manual backup authorization bound to one boot and one explicit start; stale or completed job activations cannot trigger success hooks or restart loops.
 - Verify each archive in a Btrfs incremental chain with one read-only native validation pass, retaining complete object and stream digest checks and full preflight for actual restoration.
 - Avoid an arbitrary two-hour verification timeout for explicitly authorized manual jobs; systemd owns cancellation.
