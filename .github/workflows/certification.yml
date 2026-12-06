@@ -318,7 +318,7 @@ jobs:
     name: Real Btrfs E2E on QEMU TCG
     runs-on: ubuntu-24.04
     needs: [rust]
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -358,6 +358,9 @@ jobs:
           /usr/bin/python3 transport/tests/vm/e2e_smb_network_fault.py \
             --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" \
             --iso "$RUNNER_TEMP/alpine.iso"
+      - name: Three abrupt Btrfs guest power losses and explicit native restoration
+        run: |
+          /usr/bin/python3 transport/tests/vm/e2e_btrfs_powerloss.py --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" --iso "$RUNNER_TEMP/alpine.iso"
       - name: Two isolated Linux QEMU guests sharing one CAS
         run: |
           python3 tests/qa_multimachine_two_qemu.py \

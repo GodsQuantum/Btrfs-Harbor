@@ -17,7 +17,19 @@ Baseline: public main `c5b8e3033593a5caedcc79422aa26f2a58b64602`. Candidate only
 | Real SMB3.1.1 | PASS: pre-send outage and live 6 s server freeze; one actual application retry, one Btrfs producer, 134,264,602 source bytes; native verification and byte-exact receive. |
 | Full destination | PASS: real ENOSPC in a 12 MiB disposable tmpfs; no incomplete manifest, existing archive verified; enlarged destination and explicit retry restored data exactly |
 | Static x86-64 musl transport | Built and exercised in real Alpine guest |
-| Debian-format preview package | Built on Qt 6.11.2; structural inspection only, not a distro-native lifecycle qualification |
+| Debian-format preview package | Built on Qt 6.11.2; SHA-256 `9c7fd99808ed123cfbc31525100eff99789a0db8510efed7462b09ad7f142fe8`; structural inspection only, not a distro-native lifecycle qualification |
+
+## Abrupt guest power loss and explicit recovery
+
+PASS: three real QEMU guest SIGKILLs followed by booting the same Btrfs disk, explicit retry, native stream verification and byte-exact staged receive. One vCPU, 768 MiB guest RAM. The 100,691,579-byte incremental stream was throttled for deterministic fault injection; cuts were observed at committed-object boundaries, not exact byte offsets.
+
+| Target | Observed source bytes before cut | Source bytes read after explicit retry | Reused objects | Newly written CAS bytes | Native restoration |
+|---|---:|---:|---:|---:|---|
+| 10% | 11,212,442 (11.1%) | 100,691,579 | 2/18 | 89,481,370 | PASS |
+| 50% | 56,708,752 (56.3%) | 100,691,579 | 9/18 | 43,983,940 | PASS |
+| 90% | 99,091,827 (98.4%) | 100,691,579 | 17/18 | 1,599,801 | PASS |
+
+All three final stream SHA-256 digests match. No interrupted manifest is published. The explicit retry regenerates the source stream; reused immutable objects avoid rewriting their payloads. Counters are application-level logical reads and compressed object writes, not physical block-device or network counters. A real guest reboot does not by itself qualify the native-systemd package lifecycle.
 
 ## Reproducible deduplication benchmark
 
@@ -41,4 +53,4 @@ Keep one producer through transient destination faults; preserve the bounded str
 
 ## Remaining release gates
 
-Power-loss/reboot on disposable native-systemd guests and physical low-RAM/nearly-full-SSD PSI/I/O measurements are separate gates. Package upgrade/rollback/remove on supported distributions, the three skipped GUI fixtures and exact-SHA certification CI remain required. Relative resource weights do not promise an absolute physical I/O cap or a deadline for uninterruptible kernel operations. No production-ready claim until those gates are demonstrated.
+Native-systemd reboot/job migration and physical low-RAM/nearly-full-SSD PSI/I/O measurements remain separate gates. The Alpine guest power-loss tests above qualify the transport, not installed systemd lifecycle behavior. Package upgrade/rollback/remove on supported distributions, the three skipped GUI fixtures and exact-SHA certification CI remain required. Relative resource weights do not promise an absolute physical I/O cap or a deadline for uninterruptible kernel operations. No production-ready claim until those gates are demonstrated.
