@@ -1,4 +1,4 @@
-"""No NAS, systemd, or physical workstation touched by these unit tests."""
+"""No NAS, live systemd, or physical workstation touched; offline unit fixture only."""
 import json
 import os
 from pathlib import Path
@@ -105,15 +105,49 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["PKEXEC_UID"], "1000")
 
     def test_migration_disables_only_valid_manual_boot_links_without_stopping(self):
+        import shutil
+        if not shutil.which("systemctl"):
+            self.skipTest("Offline systemctl required")
+        root = self.fixture()
+        units = root / "usr/lib/systemd/system"
+        units.mkdir(parents=True)
+        template = units / job.UNIT.format("")
+        shipping = (Path(__file__).resolve().parents[1] / "packaging/systemd" / template.name).read_text()
+        template.write_text(shipping + "\n[Install]\nWantedBy=multi-user.target\n")
+        (units / "multi-user.target").write_text("[Unit]\nDescription=Offline fixture\n")
         name = job.UNIT.format("e9ae1ccd-36e6-4cdd-81e5-9341eefbe020")
-        response = subprocess.CompletedProcess([], 0,
-            name + " enabled enabled\nother.service enabled\n"
-            "btrfs-assistant-harbor-job@invalid.service enabled\n", "")
-        with patch.object(job.subprocess, "run", return_value=response) as run:
-            self.assertEqual(job.migrate_boot_links(), [name])
-            self.assertEqual(run.call_count, 2)
-            self.assertEqual(run.call_args.args[0],
-                             ["systemctl", "disable", "--no-reload", name])
+        ctl = ["systemctl", "--root=" + str(root)]
+        subprocess.run(ctl + ["enable", name], check=True, capture_output=True)
+        runtime_name = job.UNIT.format("b9ae1ccd-36e6-4cdd-81e5-9341eefbe020")
+        subprocess.run(ctl + ["--runtime", "enable", runtime_name], check=True, capture_output=True)
+        runtime_link = root / "run/systemd/system/multi-user.target.wants" / runtime_name
+        self.assertTrue(runtime_link.is_symlink())
+        wants = root / "etc/systemd/system/multi-user.target.wants"
+        link = wants / name
+        self.assertTrue(link.is_symlink())
+        custom = wants / job.UNIT.format("a9ae1ccd-36e6-4cdd-81e5-9341eefbe020")
+        custom.symlink_to("/opt/custom/manual-instance.service")
+        invalid = wants / "btrfs-assistant-harbor-job@invalid.service"
+        invalid.symlink_to("/usr/lib/systemd/system/" + template.name)
+        template.write_text(shipping)
+        # Exact failure seen on a real systemd 261 offline root: static
+        # template instances can be absent from list-unit-files.
+        self.assertEqual(job.migrate_boot_links(root=root), [name, runtime_name])
+        self.assertFalse(runtime_link.is_symlink())
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(custom.is_symlink())
+        self.assertTrue(invalid.is_symlink())
+        self.assertEqual(job.migrate_boot_links(root=root), [])
+
+    def test_interruption_preserves_old_registry_enum_and_new_ui_state(self):
+        doc = {"state": "running", "launch_boot": "old"}
+        job.mark_interrupted(doc, "NFS disconnected")
+        self.assertEqual(doc["state"], "failed")
+        self.assertTrue(doc["interrupted"])
+        self.assertNotIn("launch_boot", doc)
+        self.assertEqual(job.reported_state(doc, False), "interrupted")
+        self.assertEqual(job.reported_state({"state": "failed"}, False), "failed")
+        self.assertEqual(job.reported_state({"state": "running"}, True), "running")
 
     def test_wrong_committed_source_is_not_accepted(self):
         doc = {"command": SEND, "owner_uid": 1000, "source_uuid": "expected",
@@ -152,7 +186,9 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(job.runner(initial["id"], root=root), 1)
             transport.assert_not_called()
         persisted = job.load(initial["id"], root)
-        self.assertEqual(persisted["state"], "interrupted")
+        self.assertEqual(persisted["state"], "failed")
+        self.assertTrue(persisted["interrupted"])
+        self.assertEqual(job.reported_state(persisted, False), "interrupted")
         self.assertEqual(persisted["command"], original)
         with patch.object(job, "require_network_repo"), \
              patch.object(job, "verify_committed", return_value=True), \
@@ -197,7 +233,8 @@ class DurableJobTests(unittest.TestCase):
                 self.assertEqual(job.runner(doc["id"], root=root), 0)
                 network.assert_not_called()
                 producer.assert_not_called()
-            self.assertEqual(job.load(doc["id"], root)["state"], "interrupted")
+            self.assertEqual(job.load(doc["id"], root)["state"], "failed")
+            self.assertEqual(job.reported_state(job.load(doc["id"], root), False), "interrupted")
 
     def test_manual_start_never_enables_at_boot(self):
         root = self.fixture()

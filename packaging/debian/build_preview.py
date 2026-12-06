@@ -13,7 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-VERSION = "1.0.0-1"
+VERSION = "1.0.0-2"
 
 def call(*args: str, cwd: Path | None = None, env: dict | None = None) -> str:
     result = subprocess.run(args, cwd=cwd, env=env, check=True,

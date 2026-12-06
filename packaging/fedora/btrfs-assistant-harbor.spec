@@ -1,7 +1,7 @@
 # R29 staging: Native Fedora44 source RPM recipe, not a public release.
 Name: btrfs-assistant-harbor
 Version: 1.0.0
-Release: 1%{?dist}
+Release: 2%{?dist}
 Summary: Btrfs Assistant fork with Snapper and guarded CAS backups
 License: GPL-3.0-or-later AND MIT
 URL: https://github.com/GodsQuantum/BTRFS-Assistant-Harbor
@@ -58,6 +58,8 @@ if [ -d /run/systemd/system ]; then
     /usr/bin/btrfs-assistant-harbor-job migrate || echo "Harbor: legacy job migration needs review" >&2
     /usr/bin/btrfs-assistant-harbor-schedule migrate || echo "Harbor: legacy schedule migration needs review" >&2
     /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || :
+    # Reload only the read-only observer on upgrade; never restart backup units.
+    /usr/bin/systemctl try-restart btrfs-assistant-harbor-progress.service >/dev/null 2>&1 || :
     /usr/bin/systemctl enable --now btrfs-assistant-harbor-progress.service >/dev/null 2>&1 || :
 fi
 

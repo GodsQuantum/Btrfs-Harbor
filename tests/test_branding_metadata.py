@@ -66,10 +66,18 @@ class BrandingTest(unittest.TestCase):
     def test_packages_share_stable_semver(self):
         version = self.release_version()
         self.assertIn(f'VERSION {version} LANGUAGES', (ROOT/'CMakeLists.txt').read_text())
-        self.assertIn(f'VERSION = "{version}-1"',(ROOT/'packaging/debian/build_preview.py').read_text())
-        self.assertIn(f'Version: {version}',(ROOT/'packaging/fedora/btrfs-assistant-harbor.spec').read_text())
-        self.assertIn(f'pkgver={version}',(ROOT/'packaging/arch/PKGBUILD.in').read_text())
-        self.assertIn(f"{version}-1+deb13",(ROOT/'.github/workflows/certification.yml').read_text())
+        deb = (ROOT/'packaging/debian/build_preview.py').read_text()
+        match = re.search(r'^VERSION = "' + re.escape(version) + r'-(\d+)"$', deb, re.M)
+        self.assertIsNotNone(match, "Missing native package revision")
+        revision = int(match.group(1))
+        self.assertGreaterEqual(revision, 1)
+        spec = (ROOT/'packaging/fedora/btrfs-assistant-harbor.spec').read_text()
+        self.assertIn(f'Version: {version}', spec)
+        self.assertIn(f'Release: {revision}%{{?dist}}', spec)
+        pkgbuild = (ROOT/'packaging/arch/PKGBUILD.in').read_text()
+        self.assertIn(f'pkgver={version}', pkgbuild)
+        self.assertRegex(pkgbuild, r'(?m)^pkgrel=' + str(revision) + '$')
+        self.assertIn(f"{version}-{revision}+deb13",(ROOT/'.github/workflows/certification.yml').read_text())
         for path in ('CHANGELOG.md','CONTRIBUTING.md','SECURITY.md','branding/BRAND.md','branding/PRESSKIT.md'):
             self.assertTrue((ROOT/path).is_file(),path)
 

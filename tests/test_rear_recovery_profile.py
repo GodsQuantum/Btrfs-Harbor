@@ -93,10 +93,17 @@ class ReaRSafetyTests(unittest.TestCase):
             for names, expected_good in cases:
                 with tarfile.open(archive, "w:gz") as tar:
                     for member in names:
-                        data = b"qa-fixture"
                         info = tarfile.TarInfo(member)
-                        info.size = len(data)
-                        tar.addfile(info, io.BytesIO(data))
+                        if member.endswith("/"):
+                            # A real directory, not an invalid regular file
+                            # with a trailing slash (GNU tar versions differ).
+                            info.type = tarfile.DIRTYPE
+                            info.size = 0
+                            tar.addfile(info)
+                        else:
+                            data = b"qa-fixture"
+                            info.size = len(data)
+                            tar.addfile(info, io.BytesIO(data))
                 result = subprocess.run(
                     ["bash", "-c",
                      "set -euo pipefail; " + function_text +

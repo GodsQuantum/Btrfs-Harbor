@@ -25,6 +25,15 @@ class ProgressInstallContract(unittest.TestCase):
         self.assertIn("systemctl disable --now btrfs-assistant-harbor-progress.service",remove)
         self.assertNotIn("systemctl stop harbor-machine-backup",remove)
         self.assertNotIn("systemctl start harbor-machine-backup",hook)
+    def test_upgrades_reload_only_readonly_observer(self):
+        for path in ("packaging/debian/postinst", "packaging/arch/btrfs-assistant-harbor.install",
+                     "packaging/fedora/btrfs-assistant-harbor.spec"):
+            hook=(ROOT/path).read_text()
+            self.assertIn("systemctl try-restart btrfs-assistant-harbor-progress.service",hook)
+            for line in hook.splitlines():
+                if "systemctl try-restart" in line:
+                    self.assertIn("btrfs-assistant-harbor-progress.service",line)
+                    self.assertNotIn("harbor-job@",line)
     def test_fedora_enable_progress(self):
         spec=(ROOT/"packaging/fedora/btrfs-assistant-harbor.spec").read_text()
         self.assertIn("systemctl enable --now btrfs-assistant-harbor-progress.service",spec)

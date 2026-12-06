@@ -4,6 +4,8 @@ harbor_enable_progress() {
         /usr/bin/btrfs-assistant-harbor-job migrate || echo "Harbor: legacy job migration needs review" >&2
         /usr/bin/btrfs-assistant-harbor-schedule migrate || echo "Harbor: legacy schedule migration needs review" >&2
         systemctl daemon-reload >/dev/null 2>&1 || :
+        # Reload only the read-only observer on upgrade; never restart backup units.
+        systemctl try-restart btrfs-assistant-harbor-progress.service >/dev/null 2>&1 || :
         systemctl enable --now btrfs-assistant-harbor-progress.service >/dev/null 2>&1 ||
             printf '%s\n' 'Harbor: could not start progress observer; inspect systemctl status' >&2
     fi

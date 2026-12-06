@@ -52,17 +52,20 @@ sync
 btrfs subvolume snapshot -r /mnt/fs/work /mnt/fs/next
 cp /mnt/share/harbor-transport /tmp/harbor-transport
 chmod 700 /tmp/harbor-transport
-adduser -D -u 1000 harborbackup
-export PKEXEC_UID=1000
+share_uid="$(stat -c %u /mnt/share)"
+test "$share_uid" -ge 1000 && test "$share_uid" -le 60000
+adduser -D -u "$share_uid" harborbackup
+export PKEXEC_UID="$share_uid"
+echo "QA_SHARED_UID=$share_uid"
 mkdir -p /mnt/share/cas
 /tmp/harbor-transport init --repo /mnt/share/cas --allow-local
-test "$(stat -c %u /mnt/share/cas/.harbor-repo-id)" = 1000
+test "$(stat -c %u /mnt/share/cas/.harbor-repo-id)" = "$PKEXEC_UID"
 /tmp/harbor-transport send --repo /mnt/share/cas --name base-vm --snapshot /mnt/fs/base --experimental --allow-local --retries 0
 /tmp/harbor-transport send --repo /mnt/share/cas --name next-vm --snapshot /mnt/fs/next --parent /mnt/fs/base --parent-archive base-vm --experimental --allow-local --retries 0
 /tmp/harbor-transport verify-stream --repo /mnt/share/cas --name base-vm
 /tmp/harbor-transport verify-stream --repo /mnt/share/cas --name next-vm
-test "$(stat -c %u /mnt/share/cas/manifests/base-vm.json)" = 1000
-test "$(stat -c %u /mnt/share/cas/manifests/next-vm.json)" = 1000
+test "$(stat -c %u /mnt/share/cas/manifests/base-vm.json)" = "$PKEXEC_UID"
+test "$(stat -c %u /mnt/share/cas/manifests/next-vm.json)" = "$PKEXEC_UID"
 mkdir -p /mnt/fs/received
 /tmp/harbor-transport receive --repo /mnt/share/cas --name next-vm --staging /mnt/fs/received --preview
 /tmp/harbor-transport receive --repo /mnt/share/cas --name next-vm --staging /mnt/fs/received --confirm
@@ -122,8 +125,8 @@ test -f /mnt/share/cas/manifests/next-vm.json
 # distributed lock semantics and is intentionally disallowed for prune.
 repo=/mnt/fs/cas-gc-qa
 mkdir -p "$repo"
-chown 1000:1000 "$repo"
-export PKEXEC_UID=1000
+export PKEXEC_UID="$(stat -c %u /mnt/share)"
+chown "$PKEXEC_UID:$(stat -c %g /mnt/share)" "$repo"
 /tmp/harbor-transport init --repo "$repo" --allow-local
 /tmp/harbor-transport send --repo "$repo" --name base-vm --snapshot /mnt/fs/base --experimental --allow-local --retries 0
 /tmp/harbor-transport send --repo "$repo" --name next-vm --snapshot /mnt/fs/next --parent /mnt/fs/base --parent-archive base-vm --experimental --allow-local --retries 0
@@ -170,10 +173,10 @@ echo HARBOR_TWO_DISTINCT_BTRFS_MEMBERS_VERIFIED
 
 ENOSPC = r"""#!/bin/sh
 set -eu
-export PKEXEC_UID=1000
+export PKEXEC_UID="$(stat -c %u /mnt/share)"
 mkdir -p /mnt/fullrepo
 mount -t tmpfs -o size=12M,mode=0755 tmpfs /mnt/fullrepo
-chown 1000:1000 /mnt/fullrepo
+chown "$PKEXEC_UID:$(stat -c %g /mnt/share)" /mnt/fullrepo
 /tmp/harbor-transport init --repo /mnt/fullrepo --allow-local
 # An existing valid archive must remain intact after destination exhaustion.
 /tmp/harbor-transport send --repo /mnt/fullrepo --name safe-base --snapshot /mnt/fs/base --experimental --allow-local --retries 0
@@ -216,8 +219,10 @@ def extract_iso(iso: Path, root: Path) -> None:
 
 def run_guest(child: pexpect.spawn, script_path: str, label: str, timeout: int = 150) -> None:
     marker = f"__HARBOR_{label}_SUCCESS__"
-    child.sendline(f"sh /mnt/share/{script_path} && echo {marker}".encode())
-    child.expect(marker.encode(), timeout=timeout)
+    child.sendline(f"sh /mnt/share/{script_path}; rc=$?; "
+                   f"if [ \"$rc\" = 0 ]; then echo {marker}; else echo HARBOR_QA_SCRIPT_FAILED:$rc; fi".encode())
+    if child.expect([marker.encode(), b"HARBOR_QA_SCRIPT_FAILED:[0-9]+"], timeout=timeout) != 0:
+        raise RuntimeError(f"Guest script failed: {script_path}")
     child.expect(r"localhost:~#", timeout=15)
     print(f"PASS {label}", flush=True)
 

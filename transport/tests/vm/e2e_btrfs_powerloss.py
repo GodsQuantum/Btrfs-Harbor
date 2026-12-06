@@ -25,7 +25,10 @@ udhcpc -i eth0 -q
 echo https://dl-cdn.alpinelinux.org/alpine/v3.23/main > /etc/apk/repositories
 echo https://dl-cdn.alpinelinux.org/alpine/v3.23/community >> /etc/apk/repositories
 apk add --no-cache btrfs-progs coreutils pv >/tmp/apk.log
-adduser -D -u 1000 harborbackup
+share_uid="$(stat -c %u /mnt/share)"
+test "$share_uid" -ge 1000 && test "$share_uid" -le 60000
+adduser -D -u "$share_uid" harborbackup
+echo "QA_SHARED_UID=$share_uid"
 cp /mnt/share/harbor-transport /tmp/harbor-transport
 chmod 700 /tmp/harbor-transport
 mkdir -p /mnt/fs
@@ -52,7 +55,7 @@ echo POWERLOSS_SOURCE_READY
 PREPARE = r"""#!/bin/sh
 set -eu
 case "$1" in 10|50|90) ;; *) exit 2 ;; esac
-export PKEXEC_UID=1000
+export PKEXEC_UID="$(stat -c %u /mnt/share)"
 repo="/mnt/share/cas-$1"
 mkdir "$repo"
 /tmp/harbor-transport init --repo "$repo" --allow-local
@@ -78,7 +81,7 @@ echo UNEXPECTED_SEND_COMPLETION > "/mnt/share/cut-$1.finished"
 RECOVER = r"""#!/bin/sh
 set -eu
 case "$1" in 10|50|90) ;; *) exit 2 ;; esac
-export PKEXEC_UID=1000
+export PKEXEC_UID="$(stat -c %u /mnt/share)"
 repo="/mnt/share/cas-$1"
 mount -t btrfs /dev/vda /mnt/fs
 test ! -e "$repo/manifests/next.json"

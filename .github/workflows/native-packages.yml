@@ -60,15 +60,9 @@ jobs:
           test -x /usr/bin/harbor-transport
           rpm -e btrfs-assistant-harbor
           if rpm -q btrfs-assistant-harbor; then exit 32; fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: startsWith(github.ref, 'refs/heads/cert/')
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 39699791484
-          name: harbor-fedora44-rpm-QA
-          path: dist/fedora44-baseline
+      - name: Fetch SHA-pinned published fedora44 rollback baseline
+        run: python3 tests/qa_release_baseline.py --platform fedora44 --out dist/fedora44-baseline
       - name: Fedora native RPM cross-version upgrade/rollback
-        if: startsWith(github.ref, 'refs/heads/cert/')
         shell: bash
         run: |
           set -euo pipefail
@@ -80,10 +74,13 @@ jobs:
           test "$old" != "$new"
           dnf upgrade -y ./dist/fedora44/btrfs-assistant-harbor-[0-9]*.rpm
           test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' btrfs-assistant-harbor)" = "$new"
+          python3 tests/qa_registry_rollback.py --phase prepare --root dist/fedora44-registry-qa
           dnf downgrade -y ./dist/fedora44-baseline/btrfs-assistant-harbor-[0-9]*.rpm
           test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' btrfs-assistant-harbor)" = "$old"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/fedora44-registry-qa
           dnf upgrade -y ./dist/fedora44/btrfs-assistant-harbor-[0-9]*.rpm
           test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' btrfs-assistant-harbor)" = "$new"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/fedora44-registry-qa
           test -x /usr/bin/harbor-transport
           dnf remove -y btrfs-assistant-harbor
           echo "PASS_FEDORA44_CROSS_VERSION old=$old new=$new"
@@ -147,15 +144,9 @@ jobs:
           test -x /usr/bin/harbor-transport
           pacman -R --noconfirm btrfs-assistant-harbor
           if pacman -Q btrfs-assistant-harbor; then exit 32; fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: startsWith(github.ref, 'refs/heads/cert/')
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 39699791484
-          name: harbor-arch-pkg-QA
-          path: dist/arch-baseline
+      - name: Fetch SHA-pinned published arch rollback baseline
+        run: python3 tests/qa_release_baseline.py --platform arch --out dist/arch-baseline
       - name: Arch native cross-version pacman upgrade and rollback
-        if: startsWith(github.ref, 'refs/heads/cert/')
         shell: bash
         run: |
           set -euo pipefail
@@ -163,14 +154,18 @@ jobs:
           (cd dist/arch && sha256sum -c SHA256SUMS)
           pacman -U --noconfirm ./dist/arch-baseline/*.pkg.tar.zst
           old="$(pacman -Q btrfs-assistant-harbor | awk '{print $2}')"
+          new="$(pacman -Qp dist/arch/btrfs-assistant-harbor-[0-9]*.pkg.tar.zst | awk '{print $2}')"
+          test "$(vercmp "$new" "$old")" -gt 0
           pacman -U --noconfirm ./dist/arch/*.pkg.tar.zst
-          new="$(pacman -Q btrfs-assistant-harbor | awk '{print $2}')"
-          test "$old" != "$new"
+          test "$(pacman -Q btrfs-assistant-harbor | awk '{print $2}')" = "$new"
+          python3 tests/qa_registry_rollback.py --phase prepare --root dist/arch-registry-qa
           test -x /usr/bin/harbor-transport
           pacman -U --noconfirm ./dist/arch-baseline/*.pkg.tar.zst
           test "$(pacman -Q btrfs-assistant-harbor | awk '{print $2}')" = "$old"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/arch-registry-qa
           pacman -U --noconfirm ./dist/arch/*.pkg.tar.zst
           test "$(pacman -Q btrfs-assistant-harbor | awk '{print $2}')" = "$new"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/arch-registry-qa
           pacman -R --noconfirm btrfs-assistant-harbor
           echo "PASS_ARCH_CROSS_VERSION old=$old new=$new"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

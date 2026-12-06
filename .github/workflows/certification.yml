@@ -120,7 +120,7 @@ jobs:
           QT_QPA_PLATFORM=offscreen ctest --test-dir build/debian13 --output-on-failure
           mkdir -p build/debian13/harbor-rust/release
           install -m 0755 prebuilt/harbor-transport build/debian13/harbor-rust/release/harbor-transport
-          python3 packaging/debian/build_preview.py --version '1.0.0-1+deb13' --build build/debian13 --out dist/debian13
+          python3 packaging/debian/build_preview.py --version '1.0.0-2+deb13' --build build/debian13 --out dist/debian13
           dpkg-deb -f dist/debian13/*.deb Package Version Architecture Depends
           (cd dist/debian13 && sha256sum *.deb > SHA256SUMS)
       - name: Debian 13 install, uninstall, reinstall and purge (disposable container)
@@ -135,21 +135,14 @@ jobs:
           test -x /usr/bin/harbor-transport
           apt-get purge -y btrfs-assistant-harbor
           if dpkg-query -W -f='${Status}' btrfs-assistant-harbor 2>/dev/null | grep -q 'install ok installed'; then exit 32; fi
-      # Baseline artifacts are pinned to an earlier green QA commit. This
-      # branch-scoped gate must not silently disappear: expired baselines fail.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: startsWith(github.ref, 'refs/heads/cert/')
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 39699791482
-          name: harbor-debian13-QA-candidate
-          path: dist/debian13-baseline
+      # Use the last published release with an independent, pinned digest.
+      - name: Fetch SHA-pinned published debian13 rollback baseline
+        run: python3 tests/qa_release_baseline.py --platform debian13 --out dist/debian13-baseline
       - name: Debian cross-version upgrade, downgrade, re-upgrade
-        if: startsWith(github.ref, 'refs/heads/cert/')
         shell: bash
         run: |
           set -euo pipefail
-          (cd dist/debian13-baseline && sed 's@  dist/debian13/@  @' SHA256SUMS | sha256sum -c -)
+          (cd dist/debian13-baseline && sha256sum -c SHA256SUMS)
           (cd dist/debian13 && sha256sum -c SHA256SUMS)
           apt-get install -y --no-install-recommends ./dist/debian13-baseline/*.deb
           old="$(dpkg-query -W -f='${Version}' btrfs-assistant-harbor)"
@@ -157,10 +150,13 @@ jobs:
           dpkg --compare-versions "$new" gt "$old"
           apt-get install -y --no-install-recommends ./dist/debian13/*.deb
           test "$(dpkg-query -W -f='${Version}' btrfs-assistant-harbor)" = "$new"
+          python3 tests/qa_registry_rollback.py --phase prepare --root dist/debian13-registry-qa
           apt-get install -y --allow-downgrades --no-install-recommends ./dist/debian13-baseline/*.deb
           test "$(dpkg-query -W -f='${Version}' btrfs-assistant-harbor)" = "$old"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/debian13-registry-qa
           apt-get install -y --no-install-recommends ./dist/debian13/*.deb
           test "$(dpkg-query -W -f='${Version}' btrfs-assistant-harbor)" = "$new"
+          python3 tests/qa_registry_rollback.py --phase check --root dist/debian13-registry-qa
           test -x /usr/bin/harbor-transport
           apt-get purge -y btrfs-assistant-harbor
           echo "PASS_DEBIAN13_CROSS_VERSION old=$old new=$new"
@@ -401,7 +397,7 @@ jobs:
           done
           sudo timeout 120s apt-get update -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20
           sudo timeout 570s env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            nfs-ganesha nfs-ganesha-vfs nfs-common btrfs-progs snapper pv \
+            nfs-common btrfs-progs snapper pv qemu-system-x86 p7zip-full python3-pexpect \
             cmake ninja-build g++ pkg-config qt6-base-dev qt6-tools-dev \
             qt6-tools-dev-tools libbtrfsutil-dev python3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -415,4 +411,8 @@ jobs:
           chmod 0755 build/qa-btrfs/harbor-transport
           test -x build/qa-btrfs/harbor-transport
       - name: Click backup, destroy Qt window, finish real Btrfs over NFS4, verify and restore
-        run: bash tests/qa_detached_systemd_btrfs_nfs.sh
+        run: |
+          curl --fail --location --retry 3 --silent --show-error \
+            --output "$RUNNER_TEMP/alpine.iso" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-virt-3.23.3-x86_64.iso
+          /usr/bin/python3 tests/qa_kernel_nfs_systemd_runner.py --iso "$RUNNER_TEMP/alpine.iso"

@@ -136,11 +136,29 @@ def active_job_ids() -> set[str]:
     return active
 
 
-def displayed_job(doc: dict, active_ids: set[str] | None = None) -> dict:
+def reported_state(doc: dict, active: bool) -> str:
     state = doc["state"]
-    if state in RUNNING and not (unit_active(doc["id"]) if active_ids is None else doc["id"] in active_ids):
-        state = "interrupted"
-    return {**doc, "state": state, "archive": recorded_archive(doc)}
+    if state in RUNNING and not active:
+        return "interrupted"
+    if state == "failed" and doc.get("interrupted") is True:
+        return "interrupted"
+    return state
+
+
+def mark_interrupted(doc: dict, reason: str) -> None:
+    # Preserve the v1 registry enum for older package readers on rollback.
+    # The current UI/CLI presents the more precise "interrupted" state.
+    doc["state"] = "failed"
+    doc["interrupted"] = True
+    doc["last_error"] = reason[:500]
+    doc.pop("launch_boot", None)
+
+
+def displayed_job(doc: dict, active_ids: set[str] | None = None) -> dict:
+    active = False
+    if doc["state"] in RUNNING:
+        active = unit_active(doc["id"]) if active_ids is None else doc["id"] in active_ids
+    return {**doc, "state": reported_state(doc, active), "archive": recorded_archive(doc)}
 
 
 def job_pending(doc: dict) -> bool:
@@ -152,6 +170,7 @@ def job_pending(doc: dict) -> bool:
 def start_job(doc: dict, root: Path, activate: bool) -> None:
     path = root / (doc["id"] + ".json")
     doc["state"] = "queued"
+    doc.pop("interrupted", None)
     doc["launch_boot"] = boot_id()
     save(path, doc)
     if activate:
@@ -305,27 +324,42 @@ def resume(job_id: str, *, root: Path = ROOT, activate: bool = True) -> dict:
     return {"id": job_id, "state": doc["state"], "archive": recorded_archive(doc)}
 
 
-def migrate_boot_links() -> list[str]:
-    """Disable legacy auto-start links without stopping any running transfer."""
-    result = subprocess.run(
-        ["systemctl", "list-unit-files", "--state=enabled,enabled-runtime",
-         "--no-legend", "--no-pager", "btrfs-assistant-harbor-job@*.service"],
-        check=True, capture_output=True, text=True, timeout=30)
+def migrate_boot_links(*, root: Path = Path("/")) -> list[str]:
+    """Disable the old WantedBy links, including static-template instances.
+
+    systemctl list-unit-files does not reliably enumerate template instances
+    after the [Install] section is removed. Discover only the original
+    multi-user.target.wants links, then use native systemctl disable. The
+    optional offline root exists solely for non-live filesystem regression tests.
+    """
+    template = UNIT.format("")
+    locations = ("/etc/systemd/system", "/run/systemd/system",
+                 "/usr/lib/systemd/system", "/lib/systemd/system")
+    targets = {Path(location) / template for location in locations}
+    root = root.resolve()
+    systemctl = ["systemctl"] + (["--root=" + str(root)] if root != Path("/") else [])
     changed = []
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if not fields:
+    prefix, suffix = "btrfs-assistant-harbor-job@", ".service"
+    for location, runtime in ((locations[0], False), (locations[1], True)):
+        wants = root / location.lstrip("/") / "multi-user.target.wants"
+        if wants.is_symlink():
+            raise ValueError(f"Refusing symlinked systemd wants directory: {wants}")
+        if not wants.is_dir():
             continue
-        name = fields[0]
-        prefix, suffix = "btrfs-assistant-harbor-job@", ".service"
-        if not name.startswith(prefix) or not name.endswith(suffix):
-            continue
-        job_id = name[len(prefix):-len(suffix)]
-        if not ID_RE.fullmatch(job_id):
-            continue
-        subprocess.run(["systemctl", "disable", "--no-reload", name],
-                       check=True, timeout=30)
-        changed.append(name)
+        for link in sorted(wants.glob(prefix + "*" + suffix)):
+            name = link.name
+            if not link.is_symlink() or not ID_RE.fullmatch(name[len(prefix):-len(suffix)]):
+                continue
+            target = Path(os.path.normpath(os.path.join(location, wants.name, os.readlink(link))))
+            if target not in targets:
+                continue  # preserve non-generated custom unit links
+            command = systemctl + (["--runtime"] if runtime else [])
+            subprocess.run(command + ["disable", "--no-reload", name],
+                           check=True, timeout=30)
+            if link.is_symlink():
+                raise RuntimeError(f"Legacy startup link remains: {link}")
+            if name not in changed:
+                changed.append(name)
     return changed
 
 
@@ -346,8 +380,7 @@ def runner(job_id: str, *, root: Path = ROOT) -> int:
     path = root / (job_id + ".json")
     if doc["state"] != "queued" or doc.get("launch_boot") != boot_id():
         if doc["state"] in RUNNING:
-            doc["state"] = "interrupted"
-            doc.pop("launch_boot", None)
+            mark_interrupted(doc, "Previous producer stopped; explicit resume required")
             save(path, doc)
         disable_completed(job_id)
         return 0
@@ -414,8 +447,7 @@ def runner(job_id: str, *, root: Path = ROOT) -> int:
         return 0
     except Exception as exc:
         if load(job_id, root)["state"] != "cancelled":
-            doc["state"] = "interrupted"
-            doc["last_error"] = str(exc)[:500]
+            mark_interrupted(doc, str(exc))
             save(path, doc)
         print(f"Harbor backup interrupted: {exc}", file=sys.stderr, flush=True)
         return 1

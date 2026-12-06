@@ -14,7 +14,7 @@ import sys
 import time
 
 try:
-    from backend.manual_jobs import ROOT, all_jobs, RUNNING, active_job_ids
+    from backend.manual_jobs import ROOT, all_jobs, RUNNING, active_job_ids, reported_state
 except ImportError:
     # Installed /usr/bin CLI has no .py suffix; never spawn a subprocess
     # or parse sensitive job state in the unprivileged Qt process.
@@ -25,6 +25,7 @@ except ImportError:
     all_jobs = legacy["all_jobs"]
     RUNNING = legacy["RUNNING"]
     active_job_ids = legacy["active_job_ids"]
+    reported_state = legacy["reported_state"]
 
 PUBLIC = Path("/run/btrfs-assistant-harbor")
 UNIT = "btrfs-assistant-harbor-job@{}.service"
@@ -173,9 +174,7 @@ def synthesize(job: dict, now: float, last: dict | None, source_size: int | None
                                  if upload_available and remains is not None and read >= 16 * 1024 * 1024
                                  else (int(remains * network_rate_ratio) if remains is not None
                                        and network_rate_ratio is not None else None))
-    state = job.get("state", "unknown")
-    if state in RUNNING and not active:
-        state = "interrupted"
+    state = reported_state(job, active)
     return dict(version=1, id=job["id"], machine=job.get("machine", ""),
                 state=state, attempt=attempt, timestamp=now, started=started,
                 bytes_read=read, uploaded_bytes=uploaded if upload_available else None,

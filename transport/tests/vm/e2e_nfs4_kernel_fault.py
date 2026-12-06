@@ -29,10 +29,10 @@ mkfs.ext4 -q -F /dev/vda
 mkdir -p /srv/test-export
 mount -t ext4 /dev/vda /srv/test-export
 chown 1000:1000 /srv/test-export
-chmod 0777 /srv/test-export
+chmod 0755 /srv/test-export
 mkdir -p /proc/fs/nfsd
 mount -t nfsd nfsd /proc/fs/nfsd
-echo '/srv/test-export *(rw,sync,fsid=0,no_subtree_check,no_root_squash,insecure)' > /etc/exports
+echo '/srv/test-export *(rw,sync,fsid=0,no_subtree_check,root_squash,insecure)' > /etc/exports
 rpcbind -w
 exportfs -rav
 rpc.mountd
@@ -57,11 +57,15 @@ apk add --no-cache btrfs-progs nfs-utils coreutils iproute2 >/tmp/apk.log
 mkdir -p /mnt/nfs
 timeout 45 mount -t nfs4 -o vers=4.1,proto=tcp,port=2050,soft,timeo=10,retrans=2 10.0.2.2:/ /mnt/nfs
 grep -qs ' /mnt/nfs nfs4 ' /proc/mounts
-mkdir -p /mnt/nfs/cas
-chown 1000:1000 /mnt/nfs/cas
+adduser -D -u 1000 harborbackup
+if touch /mnt/nfs/root-write-must-fail; then
+    echo ROOT_SQUASH_NOT_ENFORCED
+    exit 19
+fi
+echo PASS_NFS4_ROOT_SQUASH_ENFORCED
+su -s /bin/sh harborbackup -c 'mkdir /mnt/nfs/cas'
 cp /mnt/share/harbor-transport /tmp/harbor-transport
 chmod 700 /tmp/harbor-transport
-adduser -D -u 1000 harborbackup
 export PKEXEC_UID=1000
 /tmp/harbor-transport init --repo /mnt/nfs/cas
 test "$(stat -c %u /mnt/nfs/cas/.harbor-repo-id)" = 1000
@@ -125,7 +129,7 @@ echo NFS4_MID_RESTORED_EXACTLY
 
 CLIENT_FALLBACK = r"""#!/bin/sh
 set -eu
-cp /mnt/nfs/cas/.harbor-repo-id /tmp/repo-id
+su -s /bin/sh harborbackup -c 'cp /mnt/nfs/cas/.harbor-repo-id /tmp/repo-id'
 umount /mnt/nfs
 mkdir -p /mnt/nfs/cas/manifests /mnt/nfs/cas/objects
 cp /tmp/repo-id /mnt/nfs/cas/.harbor-repo-id
