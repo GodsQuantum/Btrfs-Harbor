@@ -67,6 +67,12 @@ int main() {
   REQUIRE(whole.contains("set-backup"));
   REQUIRE(whole.contains("snapper-fresh"));
   REQUIRE(whole.contains("--collect"));
+  REQUIRE(whole.contains("--property=Restart=no"));
+  REQUIRE(whole.contains("--property=Nice=10"));
+  REQUIRE(whole.contains("--property=IOSchedulingClass=idle"));
+  REQUIRE(whole.contains("--property=IOWeight=10"));
+  REQUIRE(whole.contains("--property=CPUWeight=25"));
+  REQUIRE(whole.contains("--property=KillMode=control-group"));
   REQUIRE(!whole.contains("--property=ExecStartPost=/usr/bin/systemctl poweroff"));
   const auto powerOff = wholeMachineStartArguments(
       "/mnt/backup-local/Workstations", id, machineSetId, 1000, true);

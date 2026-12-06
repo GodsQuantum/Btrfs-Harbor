@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import signal
 import json
 import os
@@ -218,7 +218,31 @@ def window_remaining(profile: Profile, now: datetime | None = None) -> int:
     end = end_h * 60 + end_m
     elapsed = (minute - start) % 1440
     length = (end - start) % 1440
-    return max(0, (length - elapsed) * 60 - now.second) if elapsed < length else 0
+    if elapsed >= length:
+        return 0
+    # Convert the civil end to real elapsed seconds. A spring-forward night
+    # is shorter, and a fall-back night is longer. Use the first available
+    # boundary; when the wall-clock end is ambiguous, never extend the job
+    # to the second occurrence just because the clock moved backwards.
+    boundary = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0, fold=0)
+    if end <= start and minute >= start:
+        boundary += timedelta(days=1)
+    first = boundary.timestamp()
+    second = boundary.replace(fold=1).timestamp()
+    if second < first:
+        # Nonexistent local time during a forward DST jump. Stop at the
+        # actual transition, not at the normalized later wall-clock time.
+        lo, hi = int(second), int(first)
+        civil = boundary.replace(tzinfo=None)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            wall = datetime.fromtimestamp(mid, tz=now.tzinfo).replace(tzinfo=None)
+            if wall >= civil:
+                hi = mid
+            else:
+                lo = mid + 1
+        first = lo
+    return max(0, int(first - now.timestamp()))
 
 
 def in_window(profile: Profile, now: datetime | None = None) -> bool:

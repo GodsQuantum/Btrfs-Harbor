@@ -75,16 +75,24 @@ def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
                                 "list", "--disable-used-space"],
                                capture_output=True, text=True, timeout=35, check=True)
     rows = eligible_snapshots(snapper_rows(json.loads(snapshots.stdout), profile.config))
-    available = [(num, path) for num, path in rows if is_readonly_snapshot(path)]
     if selected_number is not None:
         if type(selected_number) is not int or selected_number <= 0:
             raise ValueError("Invalid selected snapshot number")
-        if not any(num == selected_number for num, _ in available):
+        rows = [(num, path) for num, path in rows if num <= selected_number]
+    # Snapper metadata is a candidate list, not proof of immutability.
+    # Check only the chosen source and archived parent candidates instead
+    # of spawning btrfs property for every historical local snapshot.
+    source_index = next((i for i, (num, path) in enumerate(rows)
+                         if (selected_number is None or num == selected_number)
+                         and is_readonly_snapshot(path)), None)
+    if source_index is None:
+        if selected_number is not None:
             raise RuntimeError("Selected Snapper snapshot is not accessible and readonly")
-        available = [(num, path) for num, path in available if num <= selected_number]
-    if not available:
         raise RuntimeError("Snapper has no accessible readonly snapshot for this configuration")
-    latest_num, latest_path = available[0]
+    latest_num, latest_path = rows[source_index]
+    available = [(latest_num, latest_path)] + [
+        (num, path) for num, path in rows[source_index + 1:] if num < latest_num
+    ]
     name = f"snap-{profile.config}-{latest_num}"
     inventory = subprocess.run([cas_bin, "list", "--repo", profile.target],
                                capture_output=True, text=True, timeout=45, check=True,
@@ -144,7 +152,7 @@ def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
             recorded = str(uuid.UUID(archived_uuid))
         except ValueError:
             continue
-        if recorded == snapshot_uuid(path):
+        if is_readonly_snapshot(path) and recorded == snapshot_uuid(path):
             parent = (number, path)
             break
     if parent is not None:
@@ -167,14 +175,21 @@ def build_machine_send(profile, available: list[tuple[int, Path]], archives: lis
     from datetime import datetime, timezone
     machine = profile.machine
     prefix = f"m@{machine}@snap-{profile.config}-"
-    saved = [item for item in archives if isinstance(item, dict)
-             and isinstance(item.get("name"), str)
-             and item["name"].startswith(prefix)]
+    # Index once, even when a shared CAS contains many historical archives.
+    # Only the source and a candidate parent need live Btrfs metadata probes.
+    saved: dict[str, list[dict]] = {}
+    for item in archives:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        if not item["name"].startswith(prefix):
+            continue
+        number, separator, suffix = item["name"][len(prefix):].partition("-")
+        if separator and suffix:
+            saved.setdefault(number, []).append(item)
     latest_num, latest_path = available[0]
     latest_uuid = snapshot_uuid(latest_path)
-    latest_prefix = prefix + str(latest_num) + "-"
-    completed = [item for item in saved if item["name"].startswith(latest_prefix)
-                 and item.get("source_uuid") == latest_uuid]
+    completed = [item for item in saved.get(str(latest_num), [])
+                 if item.get("source_uuid") == latest_uuid]
     if completed:
         name = max(item["name"] for item in completed)
         subprocess.run([cas_bin, "verify-stream", "--repo", profile.target,
@@ -186,9 +201,8 @@ def build_machine_send(profile, available: list[tuple[int, Path]], archives: lis
             "--name", basename, "--machine", machine,
             "--snapshot", str(latest_path), "--experimental", "--retries", "8"]
     for number, path in available[1:]:
-        candidates = [item for item in saved
-                      if item["name"].startswith(prefix + str(number) + "-")]
-        if not candidates:
+        candidates = saved.get(str(number), [])
+        if not candidates or not is_readonly_snapshot(path):
             continue
         expected = snapshot_uuid(path)
         candidates = [item for item in candidates if item.get("source_uuid") == expected]

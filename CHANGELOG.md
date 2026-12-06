@@ -1,3 +1,14 @@
+## Unreleased — resilience / native package revision 3
+
+- Keep manual backup authorization bound to one boot and one explicit start; stale or completed job activations cannot trigger success hooks or restart loops.
+- Verify each archive in a Btrfs incremental chain with one read-only native validation pass, retaining complete object and stream digest checks and full preflight for actual restoration.
+- Avoid an arbitrary two-hour verification timeout for explicitly authorized manual jobs; systemd owns cancellation.
+- Select readonly Snapper source and archived parent lazily, without probing every historical snapshot; preserve immutable UUID checks and machine isolation.
+- Apply low-priority native CPU/I/O settings to detached whole-computer backup jobs and respect civil backup-window deadlines across DST changes.
+- Require digest-pinned native package rollback baselines and test actual boot authorization in a disposable systemd VM.
+
+This is a candidate, not an additional stable release. Archive formats and existing recovery scope remain unchanged.
+
 ## 1.0.0 — 2026-10-24
 
 Stable release for the documented Linux x86-64 backup scope:

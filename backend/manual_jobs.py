@@ -35,6 +35,7 @@ UPLOADED = re.compile(r"^HARBOR_PROGRESS_UPLOADED_BYTES=(\d+)$")
 REUSED = re.compile(r"^HARBOR_PROGRESS_REUSED_BYTES=(\d+)$")
 RUNNING = {"queued", "running", "retrying"}
 RESUMABLE = {"interrupted", "failed", "retrying"}
+NOT_AUTHORIZED = 75  # TEMPFAIL; never a successful backup or an auto-restart.
 
 
 def check_id(job_id: str) -> str:
@@ -249,7 +250,9 @@ def verify_committed(doc: dict) -> bool:
         raise RuntimeError("Committed archive identity differs from original job")
     subprocess.run(
         ["/usr/bin/harbor-transport", "verify-stream", "--repo", doc["repository"],
-         "--name", archive], check=True, timeout=7200, env=env)
+         "--name", archive], check=True, env=env)
+    # Native systemd owns cancellation of this explicit manual job. A fixed
+    # two-hour Python timeout would abandon valid large/slow backup chains.
     return True
 
 
@@ -373,17 +376,18 @@ def disable_completed(job_id: str) -> None:
 
 def runner(job_id: str, *, root: Path = ROOT) -> int:
     doc = load(job_id, root)
-    if doc["state"] == "completed":
-        return 0
-    if doc["state"] == "cancelled":
-        return 1
+    if doc["state"] in {"completed", "cancelled"}:
+        # A stale systemd activation is not a new successful backup. In
+        # particular, do not fire a legacy OnSuccess= continuation.
+        disable_completed(job_id)
+        return NOT_AUTHORIZED
     path = root / (job_id + ".json")
     if doc["state"] != "queued" or doc.get("launch_boot") != boot_id():
         if doc["state"] in RUNNING:
             mark_interrupted(doc, "Previous producer stopped; explicit resume required")
             save(path, doc)
         disable_completed(job_id)
-        return 0
+        return NOT_AUTHORIZED
     # Consume authorization before touching the destination or producer.
     doc.pop("launch_boot", None)
     doc["state"] = "running"

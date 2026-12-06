@@ -7,6 +7,7 @@ After=network-online.target remote-fs.target
 Type=exec
 ExecStart=/usr/bin/btrfs-assistant-harbor-job run --id %i
 Restart=no
+RestartPreventExitStatus=75
 Nice=10
 IOSchedulingClass=idle
 IOWeight=10

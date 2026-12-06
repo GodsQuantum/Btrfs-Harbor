@@ -208,8 +208,9 @@ class DurableJobTests(unittest.TestCase):
             initial = job.register(**GOOD, root=root, activate=False,
                                    command_builder=lambda profile, selected_number: list(SEND))
         job.cancel(initial["id"], root=root, perform_systemd=False)
-        with patch.object(job.subprocess, "Popen") as transport:
-            self.assertEqual(job.runner(initial["id"], root=root), 1)
+        with patch.object(job.subprocess, "Popen") as transport, \
+             patch.object(job, "disable_completed"):
+            self.assertEqual(job.runner(initial["id"], root=root), job.NOT_AUTHORIZED)
             transport.assert_not_called()
         self.assertEqual(job.load(initial["id"], root)["state"], "cancelled")
 
@@ -230,11 +231,40 @@ class DurableJobTests(unittest.TestCase):
             with patch.object(job, "require_network_repo") as network, \
                  patch.object(job.subprocess, "Popen") as producer, \
                  patch.object(job, "disable_completed"):
-                self.assertEqual(job.runner(doc["id"], root=root), 0)
+                self.assertEqual(job.runner(doc["id"], root=root), job.NOT_AUTHORIZED)
                 network.assert_not_called()
                 producer.assert_not_called()
             self.assertEqual(job.load(doc["id"], root)["state"], "failed")
             self.assertEqual(job.reported_state(job.load(doc["id"], root), False), "interrupted")
+
+    def test_completed_record_never_triggers_success_hooks_again(self):
+        root = self.fixture()
+        with patch.object(job, "check_store"), patch.object(job, "require_network_repo"), \
+             patch.object(job, "snapshot_uuid", return_value="1234"):
+            first = job.register(**GOOD, root=root, activate=False,
+                                 command_builder=lambda profile, selected_number: list(SEND))
+        doc = job.load(first["id"], root)
+        doc["state"] = "completed"
+        doc.pop("launch_boot", None)
+        job.save(root / (doc["id"] + ".json"), doc)
+        with patch.object(job, "require_network_repo") as network, \
+             patch.object(job, "disable_completed") as disable:
+            self.assertEqual(job.runner(doc["id"], root=root), job.NOT_AUTHORIZED)
+            network.assert_not_called()
+            disable.assert_called_once_with(doc["id"])
+        self.assertEqual(job.load(doc["id"], root), doc)
+
+    def test_large_manual_archive_verification_has_no_arbitrary_timeout(self):
+        doc = {"command": SEND, "owner_uid": 1000, "source_uuid": "expected",
+               "repository": GOOD["repo"]}
+        response = subprocess.CompletedProcess([], 0, json.dumps([{
+            "name": job.recorded_archive(doc), "source_uuid": "expected",
+            "parent_archive": None}]), "")
+        with patch.object(job.subprocess, "run", side_effect=[response, subprocess.CompletedProcess([], 0)]) as run:
+            self.assertTrue(job.verify_committed(doc))
+            self.assertEqual(run.call_count, 2)
+            self.assertNotIn("timeout", run.call_args.kwargs)
+            self.assertIn("verify-stream", run.call_args.args[0])
 
     def test_manual_start_never_enables_at_boot(self):
         root = self.fixture()

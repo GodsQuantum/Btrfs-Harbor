@@ -134,6 +134,21 @@ class ScheduleTests(unittest.TestCase):
             sched.Profile("root", "/mnt/Backup", "daily",
                           window_start="03:00", window_end="03:00")
 
+    def test_civil_night_deadline_respects_dst_transitions(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Paris")
+        p = sched.Profile("root", "/mnt/Backup", "daily")
+        self.assertEqual(sched.window_remaining(p, datetime(2026, 3, 29, 0, tzinfo=tz)), 5*3600)
+        self.assertEqual(sched.window_remaining(p, datetime(2026, 10, 25, 0, tzinfo=tz)), 7*3600)
+        q = sched.Profile("root", "/mnt/Backup", "daily",
+                          window_start="22:00", window_end="04:00")
+        self.assertEqual(sched.window_remaining(q, datetime(2026, 3, 28, 22, tzinfo=tz)), 5*3600)
+        r = sched.Profile("root", "/mnt/Backup", "daily",
+                          window_start="00:00", window_end="02:30")
+        self.assertEqual(sched.window_remaining(r, datetime(2026, 10, 25, 2, 0, tzinfo=tz, fold=1)), 0)
+        self.assertEqual(sched.window_remaining(r, datetime(2026, 3, 29, 0, tzinfo=tz)), 2*3600)
+
     def test_migration_updates_exact_legacy_units_and_preserves_custom_units(self):
         from unittest.mock import patch
         script = "/usr/bin/btrfs-assistant-harbor-schedule"

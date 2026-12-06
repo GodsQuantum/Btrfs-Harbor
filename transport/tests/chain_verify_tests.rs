@@ -115,5 +115,36 @@ fn native_stream_check_rejects_corrupted_parent_even_if_child_hash_is_valid() {
         !result.status.success(),
         "verify-stream accepted a damaged ancestor"
     );
-    assert!(!temp.path().join("dump.log").exists());
+    // Read-only validation may have started, but corrupt bytes must never
+    // reach the parser, and the child must not be validated after a bad base.
+    let parsed = std::fs::read(temp.path().join("dump.log")).unwrap_or_default();
+    assert!(
+        !parsed
+            .windows(b"base-stream".len())
+            .any(|x| x == b"base-stream")
+    );
+    assert!(
+        !parsed
+            .windows(b"child-stream".len())
+            .any(|x| x == b"child-stream")
+    );
+}
+
+#[test]
+fn native_stream_check_rejects_wrong_complete_digest_even_with_valid_objects() {
+    let temp = fixture();
+    let path = temp.path().join("repository/manifests/child.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["raw_sha256"] = serde_json::Value::String("0".repeat(64));
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(!check(&temp).status.success());
+}
+
+#[test]
+fn native_stream_check_rejects_native_parser_failure() {
+    let temp = fixture();
+    let script = temp.path().join("bin/btrfs");
+    std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nexit 23\n").unwrap();
+    assert!(!check(&temp).status.success());
 }

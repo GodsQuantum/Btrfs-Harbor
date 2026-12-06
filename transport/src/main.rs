@@ -358,14 +358,14 @@ fn verify_btrfs_stream(repo: &Repository, name: &str) -> Result<()> {
     let _lease = repo.read_lease()?;
     // A valid incremental stream is not a recoverable backup when its base
     // manifest or any of its ancestors is absent/corrupt. Scheduled jobs use
-    // verify-stream for idempotency and parent selection, so first validate
-    // the complete chain and only then run the native parser in base->child
-    // order. Identity-free legacy laboratory archives retain the standalone
-    // stream verifier (they cannot claim incremental recoverability).
+    // verify-stream for idempotency and parent selection. Validate the entire
+    // manifest graph before starting any parser, then combine verified object
+    // reads, full-stream SHA-256 and read-only native validation in ONE pass
+    // per archive. No actual receive target is opened. Restore still performs
+    // its complete preflight before writing to Btrfs.
     let archives = if repo.snapshot_identity(name)?.is_some() {
-        repo.verified_restore_chain(name)?
+        repo.restore_chain_metadata(name)?
     } else {
-        repo.verify(name)?;
         vec![name.to_owned()]
     };
     for archive in archives {
@@ -382,7 +382,7 @@ fn verify_btrfs_stream(repo: &Repository, name: &str) -> Result<()> {
             .stdin
             .take()
             .context("Btrfs validator stdin unavailable")?;
-        let copy = repo.recover_into(&archive, &mut input);
+        let copy = repo.verify_into_readonly_sink(&archive, &mut input);
         drop(input);
         if let Err(err) = copy {
             let _ = child.kill();

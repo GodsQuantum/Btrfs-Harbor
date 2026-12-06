@@ -64,3 +64,81 @@ The three published v1.0.0 runtime packages now provide durable, independently S
 A real offline systemctl 261 test exposed that list-unit-files can omit enabled template instances after removal of the Install section. Migration now finds only the historical multi-user.target.wants links pointing to the generated template and uses systemctl disable without stopping transfers. Persistent and runtime links, idempotency, invalid/custom links, and rollback-readable records are covered by regression tests. Upgrade hooks reload only the read-only progress observer; they do not restart backup services.
 
 The repaired local Python suite passes 183 tests; Qt CTest remains 8/8. The kernel NFS fixture now requires real root squash; the native systemd runner uses an isolated guest kernel NFS server, not Ganesha. The 9p tests derive their backup UID from the actual owner of the host share. The new native CI is required to qualify these changed fixtures and package hooks; prior failure results are not silently reclassified as passing. No deployment or stable publication is implied.
+
+## Follow-up: revision 3, one-pass validation and boot authorization
+
+The revision-2 package matrix passed Debian 13, Arch, Fedora 44 and Fedora
+Wayland, including native upgrade/rollback. The next revision fixes an
+additional demonstrated integration hazard: a stale direct start returning
+zero could fire an existing administrator-defined systemd OnSuccess
+continuation. Refusals now exit TEMPFAIL (75), with RestartPreventExitStatus
+75, without touching the repository or launching Btrfs. A real newly
+successful, authorized transfer retains its successful exit semantics.
+
+The native boot harness `transport/tests/vm/e2e_systemd_boot_guard.py` uses
+a disposable qcow2 snapshot of an Arch Linux cloud image, KVM, 1 GiB RAM,
+NoCloud bootcmd and a serial result, with restricted networking and no
+SSH dependency. It proved two distinct real kernel boot IDs, removal of a
+legacy enablement link, no automatic producer, no success continuation,
+no restart even with a retained Restart=on-failure drop-in, correct native
+CPU/I/O weights, and refusal of explicit direct starts of stale and
+completed records. The backing image size/mtime remained unchanged and
+the temporary guest was removed. Earlier SSH-based fixtures and a
+multi-user.target ordering attempt failed before executing the application
+test and are not counted as passes.
+
+### Native verification performance
+
+The old verify-stream implementation read each object three times: full
+chain verification, recover_into preflight, then native parser input.
+The candidate validates the manifest graph first, then reads each object
+once while checking compressed SHA-256, raw BLAKE3, lengths, and the full
+stream SHA-256, feeding only the read-only native Btrfs parser. The parser
+must also succeed. Actual receive/recovery still performs full preflight
+before writing. No archive-format or restore contract change. See the
+[Btrfs receive reference](https://btrfs.readthedocs.io/en/latest/btrfs-receive.html)
+for the read-only dump mode.
+
+Reproduce with `transport/tests/vm/e2e_verify_io.py`. A real Btrfs protocol-2
+full+incremental chain (75,519,225 raw bytes, 19 entries) was created and
+restored byte-for-byte in an isolated Alpine VM with 768 MiB configured RAM.
+The same immutable CAS in tmpfs was verified by distinct static binaries,
+alternating three untraced runs per binary, followed by one traced run per
+binary. Object open counts match the actual manifest entries.
+
+| Metric | Revision 2 | Revision 3 |
+|---|---:|---:|
+| Successful CAS object opens | 57 | 19 |
+| Logical compressed payload bytes read | 226,563,519 | 75,521,173 |
+| Median elapsed | 0.602801 s | 0.250939 s |
+| Median user + system CPU | 0.602828 s | 0.252551 s |
+
+Baseline binary SHA-256: `f2b55342aae6fa2fecc26a0be42451c43d643940ccf1413ed50174b41131cc61`.
+Candidate binary SHA-256: `7ce1da7a16af568b4eda61dc6815f0b6ab633f8d38fba1833e57afa86e9805fe`.
+These are logical payload reads and local warm-cache timings, not physical
+SSD or NFS measurements. Regression tests reject missing/corrupt ancestors,
+wrong full stream digest and native parser failure; actual restore still
+refuses a corrupted stream before writing.
+
+Explicit manual verification no longer has a hard-coded 7200-second Python
+timeout. Systemd owns cancellation. Snapper planning now probes only the
+selected readonly source and archived candidates; a 1000-snapshot test
+requires two readonly checks and two UUID probes with one matching parent.
+The entire machine backup path uses the same relative CPU/I/O priorities.
+The scheduler computes elapsed seconds to the real civil window boundary,
+including forward gaps and repeated clock hours. No new daemon or polling
+service, no automatic daytime catch-up, no absolute device cap.
+
+Local revision-3 proof: 64/64 Rust tests and strict Clippy, 189/189 Python
+tests, 8/8 CTest, real native reboot guard and real Btrfs full/incremental
+verification benchmark. A new exact-commit CI/native package matrix is
+required for stable publication. Physical low-memory/near-full-SSD PSI
+measurements and hardware-specific bare-metal restoration remain outside
+the proven VM scope. Native resource weights are relative, not a physical
+throughput guarantee. See [systemd resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html).
+
+The six independent QEMU scenarios now run in a fail-fast-disabled matrix
+with unique evidence artifacts. They still use the same pinned Alpine ISO,
+the exact static candidate binary and the original test commands. This
+reduces the serial critical path without dropping failure coverage. A
+failed scenario does not suppress results from the other five.

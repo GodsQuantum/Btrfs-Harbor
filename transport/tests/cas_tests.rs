@@ -294,3 +294,34 @@ fn shared_restore_lease_blocks_exclusive_ingest_until_reader_exits() {
     task.join().unwrap();
     assert_eq!(repository.verify("after-reader").unwrap(), 6);
 }
+
+#[test]
+fn readonly_validation_checks_all_objects_and_digest_in_one_pass() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::initialize(temp.path()).unwrap();
+    let input = contents();
+    repo.ingest("verify-once", Cursor::new(&input), || true)
+        .unwrap();
+    let mut output = Vec::new();
+    assert_eq!(
+        repo.verify_into_readonly_sink("verify-once", &mut output)
+            .unwrap(),
+        input.len() as u64
+    );
+    assert_eq!(output, input);
+    let path = temp.path().join("manifests/verify-once.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["raw_sha256"] = serde_json::Value::String("0".repeat(64));
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(
+        repo.verify_into_readonly_sink("verify-once", &mut std::io::sink())
+            .is_err()
+    );
+    let mut restore = Vec::new();
+    assert!(repo.recover_into("verify-once", &mut restore).is_err());
+    assert!(
+        restore.is_empty(),
+        "actual recovery must retain preflight semantics"
+    );
+}

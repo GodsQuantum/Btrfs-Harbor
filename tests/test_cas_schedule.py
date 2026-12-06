@@ -163,11 +163,59 @@ class CasScheduleTests(unittest.TestCase):
         identity = "10e91316-632c-435f-9275-acfb760017db"
         archives = [{"name": "m@test-host@snap-root-10-timestamp-id", "source_uuid": identity}]
         with patch.object(cas, "snapshot_uuid", return_value=identity) as probe, \
+             patch.object(cas, "is_readonly_snapshot", return_value=True), \
              patch.object(cas.subprocess, "run") as run:
             args = cas.build_machine_send(self.profile, available, archives, "harbor-transport")
         self.assertEqual([x.args[0] for x in probe.call_args_list], [Path("/snap12"), Path("/snap10")])
         self.assertEqual(run.call_args.kwargs["env"]["PKEXEC_UID"], "1000")
         self.assertIn("/snap10", args)
+
+    def test_large_history_probes_only_source_and_archived_parent(self):
+        self.profile.machine = "test-host"
+        identity = "10e91316-632c-435f-9275-acfb760017db"
+        snapshots = {"root": [{"number": n, "subvolume": "/", "read-only": True}
+                              for n in range(1, 1001)]}
+        def fake(cmd, **kwargs):
+            if cmd[0] == "snapper":
+                return SimpleNamespace(stdout=json.dumps(snapshots))
+            if cmd[1] == "list":
+                return SimpleNamespace(stdout=json.dumps([
+                    {"name":"m@other-host@snap-root-999-timestamp-id","source_uuid":identity},
+                    {"name":"m@test-host@snap-root-20-timestamp-id","source_uuid":identity},
+                ]))
+            if cmd[1] == "verify-stream":
+                return SimpleNamespace(returncode=0)
+            raise AssertionError(cmd)
+        with patch.object(cas.subprocess,"run",side_effect=fake), \
+             patch.object(cas,"is_readonly_snapshot",return_value=True) as readonly, \
+             patch.object(cas,"snapshot_uuid",return_value=identity) as uuids:
+            args = cas.build_send(self.profile)
+        paths = [Path("/.snapshots/1000/snapshot"), Path("/.snapshots/20/snapshot")]
+        self.assertEqual([x.args[0] for x in readonly.call_args_list], paths)
+        self.assertEqual([x.args[0] for x in uuids.call_args_list], paths)
+        self.assertIn(str(paths[1]), args)
+
+    def test_selected_rw_snapshot_never_falls_back_to_another_source(self):
+        with patch.object(cas.subprocess,"run",return_value=SimpleNamespace(stdout=json.dumps(self.snapper))), \
+             patch.object(cas,"is_readonly_snapshot",return_value=False) as readonly:
+            with self.assertRaisesRegex(RuntimeError, "Selected Snapper snapshot"):
+                cas.build_send(self.profile, selected_number=12)
+        readonly.assert_called_once_with(Path("/.snapshots/12/snapshot"))
+
+    def test_readonly_parent_is_rechecked_before_incremental(self):
+        self.profile.machine = "test-host"
+        identity = "10e91316-632c-435f-9275-acfb760017db"
+        available = [(12, Path("/snap12")), (11, Path("/snap11")), (10, Path("/snap10"))]
+        archives = [{"name":f"m@test-host@snap-root-{n}-timestamp-id","source_uuid":identity}
+                    for n in (11, 10)]
+        with patch.object(cas,"snapshot_uuid",return_value=identity) as uuids, \
+             patch.object(cas,"is_readonly_snapshot",side_effect=[False, True]) as readonly, \
+             patch.object(cas.subprocess,"run"):
+            args = cas.build_machine_send(self.profile, available, archives, "harbor-transport")
+        self.assertEqual([x.args[0] for x in readonly.call_args_list], [Path("/snap11"), Path("/snap10")])
+        self.assertEqual([x.args[0] for x in uuids.call_args_list], [Path("/snap12"), Path("/snap10")])
+        self.assertIn("/snap10", args)
+        self.assertNotIn("/snap11", args)
 
     def test_run_inherits_authenticated_uid(self):
         with patch.object(cas,'build_send',return_value=['harbor-transport','send','--repo','/mnt/backup']),patch.object(cas.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as run:

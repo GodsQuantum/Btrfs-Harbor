@@ -1164,8 +1164,10 @@ impl Repository {
             raw_sha256: hexsha,
         })
     }
-    /// Return the fully verified chain, from original full send to target.
-    pub fn verified_restore_chain(&self, name: &str) -> Result<Vec<String>> {
+    /// Validate the complete manifest graph without reading object payloads.
+    /// This is NOT a restore/integrity verdict. Only use it before a full
+    /// verified read under the same repository read lease.
+    pub fn restore_chain_metadata(&self, name: &str) -> Result<Vec<String>> {
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut current = name.to_owned();
@@ -1184,7 +1186,6 @@ impl Repository {
                     "incremental parent UUID mismatch"
                 );
             }
-            self.verify(&current)?;
             chain.push(current.clone());
             match (identity.parent_uuid, identity.parent_archive) {
                 (None, None) => break,
@@ -1199,14 +1200,35 @@ impl Repository {
         Ok(chain)
     }
 
+    /// Return the fully verified chain, from original full send to target.
+    pub fn verified_restore_chain(&self, name: &str) -> Result<Vec<String>> {
+        let chain = self.restore_chain_metadata(name)?;
+        for archive in &chain {
+            self.verify(archive)?;
+        }
+        Ok(chain)
+    }
+
     pub fn verify(&self, name: &str) -> Result<u64> {
+        self.verify_into_readonly_sink(name, &mut io::sink())
+    }
+
+    /// Check every object and the complete SHA-256 while delivering the
+    /// stream once. A later corrupt object can still cause failure after
+    /// earlier verified chunks have been written. The sink MUST be read-only
+    /// validation (e.g. btrfs receive --dump), not an actual restore target.
+    /// Use recover_into for an actual restore with full preflight.
+    pub fn verify_into_readonly_sink<W: Write>(&self, name: &str, output: &mut W) -> Result<u64> {
         let manifest = self.load_manifest(name)?;
         let mut digest = Sha256::new();
         let mut len = 0u64;
         for entry in &manifest.objects {
             let chunk = self.read_object(entry)?;
-            len += chunk.len() as u64;
+            len = len
+                .checked_add(chunk.len() as u64)
+                .context("raw length overflow")?;
             digest.update(&chunk);
+            output.write_all(&chunk)?;
         }
         ensure!(
             len == manifest.raw_size && format!("{:x}", digest.finalize()) == manifest.raw_sha256,

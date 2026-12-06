@@ -29,6 +29,11 @@ cleanup() {
   sudo umount -l "$WORK/btrfs" >/dev/null 2>&1 || true
   sudo rm -f /usr/local/bin/btrfs
   sudo rm -f /etc/systemd/system/btrfs-assistant-harbor-job@.service
+  if [[ -n "${UNIT:-}" ]]; then
+    sudo rm -f "/etc/systemd/system/$UNIT.d/90-harbor-qa-success.conf"
+    sudo rmdir "/etc/systemd/system/$UNIT.d" >/dev/null 2>&1 || true
+  fi
+  sudo rm -f /etc/systemd/system/harbor-qa-success-marker.service
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
   sudo rm -rf -- "$WORK" /var/lib/btrfs-assistant-harbor/manual-jobs
 }
@@ -146,7 +151,15 @@ test "$(sudo systemctl is-enabled "$UNIT" 2>/dev/null || true)" != "enabled"
 sudo env PKEXEC_UID="$RUN_UID" /usr/bin/btrfs-assistant-harbor-job list | python3 -c 'import json,sys; assert any(j["id"]==sys.argv[1] and j["state"]=="interrupted" for j in json.load(sys.stdin))' "$ID"
 echo "PASS CRASH_REQUIRES_EXPLICIT_RESUME"
 ATTEMPTS_BEFORE="$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["attempts"])' "$JOB_FILE")"
-sudo systemctl start "$UNIT"
+# Old administrator-defined OnSuccess continuations must not fire when a
+# job refuses stale authorization. The only test side effect is a marker.
+test ! -e /etc/systemd/system/harbor-qa-success-marker.service
+sudo mkdir -p "/etc/systemd/system/$UNIT.d"
+printf '[Unit]\nOnSuccess=harbor-qa-success-marker.service\n' | sudo tee "/etc/systemd/system/$UNIT.d/90-harbor-qa-success.conf" >/dev/null
+printf '[Service]\nType=oneshot\nExecStart=/usr/bin/touch %s/success-hook-ran\n' "$WORK" | sudo tee /etc/systemd/system/harbor-qa-success-marker.service >/dev/null
+sudo systemctl daemon-reload
+# Type=exec may return before the backend exits. Check its actual result.
+sudo systemctl start "$UNIT" || true
 for step in $(seq 1 30); do
     if ! sudo systemctl is-active --quiet "$UNIT"; then break; fi
     sleep 1
@@ -155,7 +168,14 @@ if sudo systemctl is-active --quiet "$UNIT"; then
     echo "FAIL_UNAUTHORIZED_JOB_RESTART"; exit 1
 fi
 test "$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["attempts"])' "$JOB_FILE")" = "$ATTEMPTS_BEFORE"
+test "$(sudo systemctl show "$UNIT" -p ExecMainStatus --value)" = 75
+test "$(sudo systemctl show "$UNIT" -p Result --value)" = exit-code
+test ! -e "$WORK/success-hook-ran"
 echo "PASS_DIRECT_START_WITHOUT_AUTHORIZATION_REFUSED"
+echo "PASS_UNAUTHORIZED_START_DOES_NOT_TRIGGER_ON_SUCCESS"
+sudo rm -f "/etc/systemd/system/$UNIT.d/90-harbor-qa-success.conf" /etc/systemd/system/harbor-qa-success-marker.service
+sudo rmdir "/etc/systemd/system/$UNIT.d"
+sudo systemctl daemon-reload
 
 sudo env PKEXEC_UID="$RUN_UID" /usr/bin/btrfs-assistant-harbor-job resume --id "$ID"
 STATE=""

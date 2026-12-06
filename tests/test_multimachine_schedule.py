@@ -42,6 +42,7 @@ class MachineSchedules(unittest.TestCase):
                     if "/11/" in str(path) else
                     "ac451d79-5b95-4375-8970-cddde7b83938")
         with patch.object(cas_schedule, "snapshot_uuid", side_effect=fake_uuid), \
+             patch.object(cas_schedule, "is_readonly_snapshot", return_value=True), \
              patch.object(cas_schedule.subprocess, "run",
                           return_value=SimpleNamespace(returncode=0)) as verify:
             cmd = cas_schedule.build_machine_send(profile, snapshots, archives, "harbor-transport")
