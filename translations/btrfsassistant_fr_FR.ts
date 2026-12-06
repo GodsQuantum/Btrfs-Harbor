@@ -869,6 +869,42 @@ Restauration amorçable sur machine nue : NON CERTIFIÉE.
             <source>The verified backup was received, but safe activation checks could not start.</source>
             <translation>La sauvegarde vérifiée a été reçue, mais les contrôles d’activation sécurisés n’ont pas pu démarrer.</translation>
         </message>
+        <message>
+            <source>Backup window starts</source>
+            <translation>Début de la fenêtre de sauvegarde</translation>
+        </message>
+        <message>
+            <source>Backup window ends</source>
+            <translation>Fin de la fenêtre de sauvegarde</translation>
+        </message>
+        <message>
+            <source>Missed scheduled backups are skipped. Manual backups can start at any time.</source>
+            <translation>Les sauvegardes planifiées manquées sont ignorées. Les sauvegardes manuelles peuvent démarrer à tout moment.</translation>
+        </message>
+        <message>
+            <source>Harbor will select a verified CAS parent automatically. The systemd backup continues if the window closes. After a restart, resume it explicitly. Start now?</source>
+            <translation>Harbor sélectionnera automatiquement un parent CAS vérifié. La sauvegarde systemd continue si la fenêtre est fermée. Après un redémarrage, reprenez-la explicitement. Démarrer maintenant ?</translation>
+        </message>
+        <message>
+            <source>Resume CAS backup</source>
+            <translation>Reprendre la sauvegarde CAS</translation>
+        </message>
+        <message>
+            <source>Resume this interrupted job? If its Btrfs producer stopped, the source must be read again. Verified CAS chunks will be reused.</source>
+            <translation>Reprendre cette tâche interrompue ? Si le producteur Btrfs s’est arrêté, la source devra être relue. Les blocs CAS vérifiés seront réutilisés.</translation>
+        </message>
+        <message>
+            <source>Choose a valid Snapper config, destination, frequency and backup window.</source>
+            <translation>Choisissez une configuration Snapper, une destination, une fréquence et une fenêtre valides.</translation>
+        </message>
+        <message>
+            <source>%1 — interrupted (attempts: %2)</source>
+            <translation>%1 — interrompue (tentatives : %2)</translation>
+        </message>
+        <message>
+            <source>No interrupted CAS jobs for this machine and destination.</source>
+            <translation>Aucune sauvegarde CAS interrompue pour cette machine et cette destination.</translation>
+        </message>
 </context>
     <context>
         <name>Btrfs</name>

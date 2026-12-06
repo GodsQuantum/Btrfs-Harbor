@@ -2379,6 +2379,42 @@ This cannot be undone. The plan will be checked again under repository lock.</so
             <source>The verified backup was received, but safe activation checks could not start.</source>
             <translation>已收到验证后的备份，但无法启动安全激活检查。</translation>
         </message>
+        <message>
+            <source>Backup window starts</source>
+            <translation>备份窗口开始</translation>
+        </message>
+        <message>
+            <source>Backup window ends</source>
+            <translation>备份窗口结束</translation>
+        </message>
+        <message>
+            <source>Missed scheduled backups are skipped. Manual backups can start at any time.</source>
+            <translation>错过的计划备份将被跳过。手动备份可随时启动。</translation>
+        </message>
+        <message>
+            <source>Harbor will select a verified CAS parent automatically. The systemd backup continues if the window closes. After a restart, resume it explicitly. Start now?</source>
+            <translation>Harbor 将自动选择已验证的 CAS 父快照。关闭窗口后 systemd 备份仍会继续。重启后需要手动恢复。立即开始？</translation>
+        </message>
+        <message>
+            <source>Resume CAS backup</source>
+            <translation>恢复 CAS 备份</translation>
+        </message>
+        <message>
+            <source>Resume this interrupted job? If its Btrfs producer stopped, the source must be read again. Verified CAS chunks will be reused.</source>
+            <translation>恢复此中断的任务？如果 Btrfs 发送进程已停止，必须重新读取源数据。已验证的 CAS 数据块将被复用。</translation>
+        </message>
+        <message>
+            <source>Choose a valid Snapper config, destination, frequency and backup window.</source>
+            <translation>请选择有效的 Snapper 配置、目标、频率及备份窗口。</translation>
+        </message>
+        <message>
+            <source>%1 — interrupted (attempts: %2)</source>
+            <translation>%1 — 已中断（尝试次数：%2）</translation>
+        </message>
+        <message>
+            <source>No interrupted CAS jobs for this machine and destination.</source>
+            <translation>此机器和目标没有中断的 CAS 任务。</translation>
+        </message>
 </context>
     <context>
         <name>HarborLanguage</name>

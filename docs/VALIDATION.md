@@ -14,6 +14,8 @@ The real Pegasus backup of 2026-10-23/24 completed all 9 Btrfs archives
 plus EFI in backup-local. A corresponding bare-metal restoration on Pegasus
 has NOT been demonstrated. End-to-end VM restoration tests are separate.
 
+The December 6 resilience candidate is separately tracked in [QA_RESILIENT_SEND_2026-12-06.md](validation/QA_RESILIENT_SEND_2026-12-06.md). Its new release is not implied by the earlier release gates.
+
 The historical validation checkpoints below refer to their older candidates,
 including their past reasons for delaying a stable release.
 

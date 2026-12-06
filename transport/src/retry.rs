@@ -8,7 +8,7 @@ pub struct RetryOutcome<T> {
     pub retries: u32,
 }
 
-fn is_transient(error: &anyhow::Error) -> bool {
+pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<io::Error>().is_some_and(|error| {
             matches!(

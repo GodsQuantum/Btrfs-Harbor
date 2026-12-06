@@ -55,6 +55,8 @@ install -Dm644 README.fr.md %{buildroot}/usr/share/doc/btrfs-assistant-harbor/RE
 # Read-only progress observer: never starts a backup.
 %post
 if [ -d /run/systemd/system ]; then
+    /usr/bin/btrfs-assistant-harbor-job migrate || echo "Harbor: legacy job migration needs review" >&2
+    /usr/bin/btrfs-assistant-harbor-schedule migrate || echo "Harbor: legacy schedule migration needs review" >&2
     /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || :
     /usr/bin/systemctl enable --now btrfs-assistant-harbor-progress.service >/dev/null 2>&1 || :
 fi

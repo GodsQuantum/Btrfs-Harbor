@@ -158,8 +158,14 @@ int main() {
   REQUIRE(timed.at(timed.indexOf("--weekdays") + 1) == "Mon,Wed,Fri");
   REQUIRE(!timed.contains("--no-catch-up"));
   const auto noCatchup = scheduleInstallerArguments("root", casPath, "daily", false, true,
-      "Pegasus", "21:30", {}, false);
+      "Pegasus", "21:30", {}, false, false, "21:00", "06:00");
   REQUIRE(noCatchup.contains("--no-catch-up"));
+  REQUIRE(noCatchup.contains("--window-start"));
+  REQUIRE(noCatchup.contains("21:00"));
+  REQUIRE(scheduleInstallerArguments("root", casPath, "daily", false, true,
+      "Pegasus", "15:00").isEmpty());
+  REQUIRE(scheduleInstallerArguments("root", casPath, "daily", false, true,
+      "Pegasus", "03:00", {}, false, false, "03:00", "03:00").isEmpty());
   REQUIRE(scheduleInstallerArguments("root", casPath, "weekly", false, true,
       "Pegasus", "25:45", {"Mon"}).isEmpty());
   REQUIRE(scheduleInstallerArguments("root", casPath, "weekly", false, true,

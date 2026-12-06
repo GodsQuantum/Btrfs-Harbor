@@ -35,6 +35,9 @@ chmod 640 /mnt/fs/work/docs/one.txt
 ln /mnt/fs/work/docs/one.txt /mnt/fs/work/docs/hardlink.txt
 ln -s one.txt /mnt/fs/work/docs/symlink.txt
 setfattr -n user.harbor_test -v metadata-preserved /mnt/fs/work/docs/one.txt
+setfacl -m u:1000:r-- /mnt/fs/work/docs/one.txt
+dd if=/dev/urandom of=/mnt/fs/work/reflink-source.bin bs=1M count=2 status=none
+cp --reflink=always /mnt/fs/work/reflink-source.bin /mnt/fs/work/reflink-copy.bin
 truncate -s 16M /mnt/fs/work/sparse.bin
 printf 'end' | dd of=/mnt/fs/work/sparse.bin bs=1 seek=16777213 conv=notrunc 2>/dev/null
 dd if=/dev/urandom of=/mnt/fs/work/blob.bin bs=4096 count=32 2>/dev/null
@@ -70,6 +73,17 @@ test "$(stat -c %a /mnt/fs/received/next/docs/one.txt)" = "640"
 test "$(readlink /mnt/fs/received/next/docs/symlink.txt)" = "one.txt"
 test "$(stat -c %i /mnt/fs/received/next/docs/one.txt)" = "$(stat -c %i /mnt/fs/received/next/docs/hardlink.txt)"
 getfattr -n user.harbor_test /mnt/fs/received/next/docs/one.txt | grep -q metadata-preserved
+getfacl -n -c /mnt/fs/work/docs/one.txt > /tmp/acl-source
+getfacl -n -c /mnt/fs/received/next/docs/one.txt > /tmp/acl-received
+cmp /tmp/acl-source /tmp/acl-received
+test "$(stat -c %b /mnt/fs/received/next/sparse.bin)" -lt 1024
+cmp /mnt/fs/received/next/reflink-source.bin /mnt/fs/received/next/reflink-copy.bin
+# FIEMAP: both files must reference the same physical extents.
+for file in reflink-source.bin reflink-copy.bin; do
+    filefrag -v "/mnt/fs/received/next/$file" | awk '/^[[:space:]]*[0-9]+:/ {print $4, $5}' > "/tmp/$file.extents"
+    test -s "/tmp/$file.extents"
+done
+cmp /tmp/reflink-source.bin.extents /tmp/reflink-copy.bin.extents
 test ! -e /mnt/fs/received/next/nested/secret.txt
 btrfs property get -ts /mnt/fs/received/next ro | grep -q 'ro=true'
 echo HARBOR_FULL_AND_INCREMENTAL_RECEIVE_VERIFIED
@@ -154,6 +168,38 @@ btrfs property get -ts /mnt/fs/multi-volume-restore/nested-ro ro | grep -q 'ro=t
 echo HARBOR_TWO_DISTINCT_BTRFS_MEMBERS_VERIFIED
 """
 
+ENOSPC = r"""#!/bin/sh
+set -eu
+export PKEXEC_UID=1000
+mkdir -p /mnt/fullrepo
+mount -t tmpfs -o size=12M,mode=0755 tmpfs /mnt/fullrepo
+chown 1000:1000 /mnt/fullrepo
+/tmp/harbor-transport init --repo /mnt/fullrepo --allow-local
+# An existing valid archive must remain intact after destination exhaustion.
+/tmp/harbor-transport send --repo /mnt/fullrepo --name safe-base --snapshot /mnt/fs/base --experimental --allow-local --retries 0
+dd if=/dev/urandom of=/mnt/fs/work/enospc.bin bs=1M count=32 status=none
+sync
+btrfs subvolume snapshot -r /mnt/fs/work /mnt/fs/full-ro
+if /tmp/harbor-transport send --repo /mnt/fullrepo --name full-destination --snapshot /mnt/fs/full-ro --experimental --allow-local --retries 2 > /tmp/full.log 2>&1; then
+    echo UNEXPECTED_SUCCESS_ON_FULL_REPO
+    exit 41
+fi
+cat /tmp/full.log
+grep -Ei 'No space left|ENOSPC|os error 28' /tmp/full.log
+test ! -e /mnt/fullrepo/manifests/full-destination.json
+/tmp/harbor-transport verify-stream --repo /mnt/fullrepo --name safe-base
+mount -o remount,size=96M /mnt/fullrepo
+/tmp/harbor-transport send --repo /mnt/fullrepo --name full-destination --snapshot /mnt/fs/full-ro --experimental --allow-local --retries 0
+/tmp/harbor-transport verify-stream --repo /mnt/fullrepo --name full-destination
+mkdir -p /mnt/fs/full-received
+/tmp/harbor-transport receive --repo /mnt/fullrepo --name full-destination --staging /mnt/fs/full-received --confirm
+cmp /mnt/fs/work/enospc.bin /mnt/fs/full-received/full-ro/enospc.bin
+/tmp/harbor-transport verify-stream --repo /mnt/fullrepo --name safe-base
+umount /mnt/fullrepo
+echo HARBOR_ENOSPC_EXPLICIT_RETRY_VERIFIED
+"""
+
+
 def require_binary(path: str) -> None:
     if not shutil.which(path):
         raise RuntimeError(f"Required tool is missing: {path}")
@@ -203,6 +249,7 @@ def main() -> None:
         (share / "negative.sh").write_text(NEGATIVE)
         (share / "prune.sh").write_text(PRUNE)
         (share / "multi-volume.sh").write_text(MULTIVOLUME)
+        (share / "enospc.sh").write_text(ENOSPC)
         qemu = [
             "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "qemu64",
             "-m", "768", "-smp", "2",
@@ -224,7 +271,7 @@ def main() -> None:
             child.expect(b"localhost:~#", timeout=40)
             child.sendline(b"stty -echo")
             child.expect(b"localhost:~#", timeout=15)
-            child.sendline(b"ip link set eth0 up; udhcpc -i eth0 -q; echo https://dl-cdn.alpinelinux.org/alpine/v3.23/main > /etc/apk/repositories; apk add --no-cache btrfs-progs coreutils attr jq >/tmp/apk.log; mkdir -p /mnt/share; mount -t 9p -o trans=virtio,version=9p2000.L hostshare /mnt/share; echo __GUEST_READY__")
+            child.sendline(b"ip link set eth0 up; udhcpc -i eth0 -q; echo https://dl-cdn.alpinelinux.org/alpine/v3.23/main > /etc/apk/repositories; apk add --no-cache btrfs-progs coreutils attr acl e2fsprogs-extra jq >/tmp/apk.log; mkdir -p /mnt/share; mount -t 9p -o trans=virtio,version=9p2000.L hostshare /mnt/share; echo __GUEST_READY__")
             child.expect(b"__GUEST_READY__", timeout=150)
             child.expect(b"localhost:~#", timeout=15)
             run_guest(child, "prepare.sh", "FULL_INCREMENTAL", 180)
@@ -236,12 +283,13 @@ def main() -> None:
             run_guest(child, "negative.sh", "FAIL_CLOSED", 120)
             run_guest(child, "prune.sh", "PRUNE_RESTORE", 150)
             run_guest(child, "multi-volume.sh", "MULTI_VOLUME", 150)
+            run_guest(child, "enospc.sh", "ENOSPC_EXPLICIT_RETRY", 180)
             child.sendline(b"poweroff")
             child.expect(pexpect.EOF, timeout=45)
             print("PASS E2E QEMU BTRFS ISOLATED", flush=True)
         except BaseException:
             logfile.flush()
-            print(f"VM test failed; guest log tail: {work / 'guest-console.log'}", flush=True)
+            print("VM test failed; guest log tail:", (work / "guest-console.log").read_bytes()[-5000:].decode("utf8", "replace"), flush=True)
             raise
         finally:
             if child.isalive():

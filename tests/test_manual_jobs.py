@@ -26,6 +26,16 @@ class DurableJobTests(unittest.TestCase):
         root.mkdir()
         return root
 
+    def test_active_job_inventory_uses_single_systemd_query_and_validates_ids(self):
+        from subprocess import CompletedProcess
+        valid = "e9ae1ccd-36e6-4cdd-81e5-9341eefbe020"
+        lines = (f"btrfs-assistant-harbor-job@{valid}.service loaded active running\n"
+                 "btrfs-assistant-harbor-job@bad.service loaded active running\n"
+                 "unrelated.service loaded active running\n")
+        with patch.object(job.subprocess, "run", return_value=CompletedProcess([], 0, lines, "")) as run:
+            self.assertEqual(job.active_job_ids(), {valid})
+            run.assert_called_once()
+
     def test_rejects_invalid_id_and_source(self):
         for bad in ("../a", "c", "a" * 36, "abc\n"):
             with self.assertRaises(ValueError):
@@ -94,6 +104,28 @@ class DurableJobTests(unittest.TestCase):
             self.assertFalse(job.verify_committed(doc))
             self.assertEqual(run.call_args.kwargs["env"]["PKEXEC_UID"], "1000")
 
+    def test_migration_disables_only_valid_manual_boot_links_without_stopping(self):
+        name = job.UNIT.format("e9ae1ccd-36e6-4cdd-81e5-9341eefbe020")
+        response = subprocess.CompletedProcess([], 0,
+            name + " enabled enabled\nother.service enabled\n"
+            "btrfs-assistant-harbor-job@invalid.service enabled\n", "")
+        with patch.object(job.subprocess, "run", return_value=response) as run:
+            self.assertEqual(job.migrate_boot_links(), [name])
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0],
+                             ["systemctl", "disable", "--no-reload", name])
+
+    def test_wrong_committed_source_is_not_accepted(self):
+        doc = {"command": SEND, "owner_uid": 1000, "source_uuid": "expected",
+               "repository": GOOD["repo"]}
+        response = subprocess.CompletedProcess([], 0, json.dumps([{
+            "name": job.recorded_archive(doc), "source_uuid": "other",
+            "parent_archive": None}]), "")
+        with patch.object(job.subprocess, "run", return_value=response) as run:
+            with self.assertRaises(RuntimeError):
+                job.verify_committed(doc)
+            run.assert_called_once()
+
     def test_existing_verified_archive_skips_replaying_transfer(self):
         root = self.fixture()
         with patch.object(job, "check_store"), patch.object(job, "require_network_repo"), \
@@ -120,12 +152,14 @@ class DurableJobTests(unittest.TestCase):
             self.assertEqual(job.runner(initial["id"], root=root), 1)
             transport.assert_not_called()
         persisted = job.load(initial["id"], root)
-        self.assertEqual(persisted["state"], "retrying")
+        self.assertEqual(persisted["state"], "interrupted")
         self.assertEqual(persisted["command"], original)
         with patch.object(job, "require_network_repo"), \
              patch.object(job, "verify_committed", return_value=True), \
              patch.object(job, "disable_completed") as disable, \
              patch.object(job.subprocess, "Popen") as transport:
+            with patch.object(job, "unit_active", return_value=False), patch.object(job, "check_store"):
+                job.resume(initial["id"], root=root, activate=False)
             self.assertEqual(job.runner(initial["id"], root=root), 0)
             transport.assert_not_called()
             disable.assert_called_once_with(initial["id"])
@@ -143,11 +177,63 @@ class DurableJobTests(unittest.TestCase):
             transport.assert_not_called()
         self.assertEqual(job.load(initial["id"], root)["state"], "cancelled")
 
+    def test_legacy_or_previous_boot_job_cannot_start_producer(self):
+        for old_boot in (None, "previous-boot"):
+            root = self.fixture()
+            with patch.object(job, "check_store"), patch.object(job, "require_network_repo"), \
+                 patch.object(job, "snapshot_uuid", return_value="1234"):
+                first = job.register(**GOOD, root=root, activate=False,
+                                     command_builder=lambda profile, selected_number: list(SEND))
+            doc = job.load(first["id"], root)
+            if old_boot is None:
+                doc.pop("launch_boot", None)
+            else:
+                doc["launch_boot"] = old_boot
+            doc["state"] = "retrying"
+            job.save(root / (doc["id"] + ".json"), doc)
+            with patch.object(job, "require_network_repo") as network, \
+                 patch.object(job.subprocess, "Popen") as producer, \
+                 patch.object(job, "disable_completed"):
+                self.assertEqual(job.runner(doc["id"], root=root), 0)
+                network.assert_not_called()
+                producer.assert_not_called()
+            self.assertEqual(job.load(doc["id"], root)["state"], "interrupted")
+
+    def test_manual_start_never_enables_at_boot(self):
+        root = self.fixture()
+        with patch.object(job, "check_store"), patch.object(job, "require_network_repo"), \
+             patch.object(job, "snapshot_uuid", return_value="1234"), \
+             patch.object(job.subprocess, "run") as systemctl:
+            first = job.register(**GOOD, root=root,
+                                 command_builder=lambda profile, selected_number: list(SEND))
+        self.assertEqual(systemctl.call_args.args[0],
+                         ["systemctl", "start", job.UNIT.format(first["id"])])
+
+    def test_explicit_resume_does_not_change_archive_or_relaunch_active_job(self):
+        root = self.fixture()
+        with patch.object(job, "check_store"), patch.object(job, "require_network_repo"), \
+             patch.object(job, "snapshot_uuid", return_value="1234"):
+            first = job.register(**GOOD, root=root, activate=False,
+                                 command_builder=lambda profile, selected_number: list(SEND))
+        doc = job.load(first["id"], root)
+        doc["state"] = "interrupted"
+        doc["attempts"] = 7
+        job.save(root / (doc["id"] + ".json"), doc)
+        with patch.object(job, "unit_active", return_value=True), patch.object(job, "check_store"), self.assertRaises(RuntimeError):
+            job.resume(doc["id"], root=root, activate=False)
+        with patch.object(job, "unit_active", return_value=False), patch.object(job, "check_store"):
+            job.resume(doc["id"], root=root, activate=False)
+        resumed = job.load(doc["id"], root)
+        self.assertEqual(resumed["command"], SEND)
+        self.assertEqual(resumed["attempts"], 7)
+        self.assertEqual(resumed["state"], "queued")
+        self.assertEqual(resumed["launch_boot"], job.boot_id())
+
     def test_old_scheduled_profiles_are_not_activated_by_manual_package(self):
         unit = Path(__file__).resolve().parents[1] / "packaging/systemd/btrfs-assistant-harbor-job@.service"
         content = unit.read_text()
-        self.assertIn("Restart=on-failure", content)
-        self.assertIn("WantedBy=multi-user.target", content)
+        self.assertIn("Restart=no", content)
+        self.assertNotIn("WantedBy=multi-user.target", content)
         self.assertIn("KillMode=control-group", content)
         self.assertIn("run --id %i", content)
         self.assertNotIn("OnCalendar=", content)

@@ -467,7 +467,7 @@ private slots:
         c->setCurrentIndex(1);
         QApplication::processEvents();
         QVERIFY(init->isEnabled() && del->isEnabled() && sweep->isEnabled());
-        QVERIFY(!resume->isEnabled() && !interrupted->isEnabled());
+        QVERIFY(resume->isEnabled() && interrupted->isEnabled());
         c->setCurrentIndex(0);
         QApplication::processEvents();
         QVERIFY(!del->isEnabled() && !sweep->isEnabled() && resume->isEnabled());

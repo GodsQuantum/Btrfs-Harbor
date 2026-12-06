@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Isolated NFSv4.1 kernel server + Linux NFS client, disposable QEMU TCG.
 
-No mounts/export changes on Cloud9, LXC700 host or Pegasus. Both server
+No mounts/export changes on the development host or any production client. Both server
 and client run in unprivileged disposable guest VMs, with separate disks.
 Pauses the SERVER VM during active NFS writes to prove restart/resume.
 """
+import argparse
 import os
 import pathlib
 import shutil
@@ -15,9 +16,6 @@ import time
 import pexpect
 from e2e_alpine_btrfs import extract_iso, BIN
 
-LAB = pathlib.Path.home() / 'Dev/.harbor-nfs3-lab'
-ISO = LAB / 'alpine.iso'
-ROOT = pathlib.Path.home() / 'Dev'
 
 SERVER_SCRIPT = r"""#!/bin/sh
 set -eu
@@ -95,13 +93,28 @@ dd if=/dev/urandom of=/mnt/fs/work/mid-data bs=1M count=112 status=none
 echo updated > /mnt/fs/work/docs/test.txt
 sync
 btrfs subvolume snapshot -r /mnt/fs/work /mnt/fs/mid
+mkdir -p /tmp/harbor-test-bin
+export HARBOR_TEST_REAL_BTRFS="$(command -v btrfs)"
+test -x "$HARBOR_TEST_REAL_BTRFS"
+cat > /tmp/harbor-test-bin/btrfs <<'WRAPPER'
+#!/bin/sh
+if [ "$1" = send ]; then
+    printf '%s\n' "$$" >> /mnt/share/mid-producer-pids
+fi
+exec "$HARBOR_TEST_REAL_BTRFS" "$@"
+WRAPPER
+chmod 700 /tmp/harbor-test-bin/btrfs
+export PATH="/tmp/harbor-test-bin:$PATH"
 echo NFS4_MID_READY
 set +e
 timeout 230 /tmp/harbor-transport send --repo /mnt/nfs/cas --name mid --snapshot /mnt/fs/mid --parent /mnt/fs/next --parent-archive next --experimental --retries 8 > /mnt/share/nfs4-result.log 2>&1
 rc=$?
 set -e
+echo "$rc" > /mnt/share/nfs4-exit
 cat /mnt/share/nfs4-result.log
 test "$rc" = 0 || { echo NFS4_MID_SEND_FAILED; exit "$rc"; }
+test "$(wc -l < /mnt/share/mid-producer-pids)" = 1
+echo NFS4_SINGLE_BTRFS_PRODUCER
 /tmp/harbor-transport verify-stream --repo /mnt/nfs/cas --name mid
 mkdir -p /mnt/fs/received2
 /tmp/harbor-transport receive --repo /mnt/nfs/cas --name mid --staging /mnt/fs/received2 --confirm
@@ -167,12 +180,18 @@ def count_objects(path):
         return 0
 
 def main():
-    assert BIN.is_file() and ISO.is_file()
-    with tempfile.TemporaryDirectory(prefix='.harbor-kernel-nfs4-',dir=ROOT) as tmp:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iso", required=True, type=pathlib.Path)
+    parser.add_argument("--binary", default=BIN, type=pathlib.Path)
+    parser.add_argument("--temp-root", default=pathlib.Path(tempfile.gettempdir()), type=pathlib.Path)
+    args = parser.parse_args()
+    iso, binary = args.iso.resolve(), args.binary.resolve()
+    assert binary.is_file() and iso.is_file()
+    with tempfile.TemporaryDirectory(prefix='.harbor-kernel-nfs4-',dir=args.temp_root) as tmp:
         base=pathlib.Path(tmp)
         s=base/'server'; c=base/'client'; s.mkdir(); c.mkdir()
         (s/'share').mkdir(); (c/'share').mkdir()
-        shutil.copy2(BIN,c/'share/harbor-transport')
+        shutil.copy2(binary,c/'share/harbor-transport')
         (s/'share/server.sh').write_text(SERVER_SCRIPT)
         (c/'share/boot.sh').write_text(CLIENT_BOOT)
         (c/'share/mid.sh').write_text(CLIENT_MID)
@@ -180,15 +199,16 @@ def main():
         server=None;client=None;paused=False
         with (base/'server-console.log').open('wb') as sf, (base/'client-console.log').open('wb') as cf:
             try:
-                server=start_guest(make_guest(s,ISO,',hostfwd=tcp:127.0.0.1:2050-:2049',ram=768),sf)
+                server=start_guest(make_guest(s,iso,',hostfwd=tcp:127.0.0.1:2050-:2049',ram=768),sf)
                 guest_command(server,'server.sh','KERNEL_NFSV4_SERVER_READY',160)
-                client=start_guest(make_guest(c,ISO,'',ram=1024),cf)
+                client=start_guest(make_guest(c,iso,'',ram=1024),cf)
                 guest_command(client,'boot.sh','NFS4_BASELINE_VERIFIED',220)
                 print('PASS REAL KERNEL NFSV4 FULL AND INCREMENTAL BTRFS',flush=True)
                 client.sendline(b'modprobe sch_tbf || :; tc qdisc replace dev eth0 root tbf rate 25mbit burst 128kb latency 500ms && echo THROTTLED')
                 client.expect(b'THROTTLED',timeout=35)
                 client.expect(b'localhost:~#',timeout=20)
                 before=count_objects(s/'share/object-count.txt')
+                print("NFS4 baseline objects", before, flush=True)
                 client.sendline(b'sh /mnt/share/mid.sh; echo MID_SCRIPT_END')
                 client.expect(b'NFS4_MID_READY',timeout=130)
                 deadline=time.monotonic()+90
@@ -196,6 +216,8 @@ def main():
                 while time.monotonic()<deadline:
                     after=count_objects(s/'share/object-count.txt')
                     if after >= before+3:break
+                    if (c/'share/nfs4-exit').exists():
+                        raise RuntimeError("Mid-stream send exited before fault: " + (c/'share/nfs4-exit').read_text())
                     time.sleep(0.2)
                 if after < before+3:
                     raise RuntimeError('kernel NFSv4 server did not persist 3 new objects before fault')
@@ -207,6 +229,8 @@ def main():
                 paused=False
                 print('FAULT KERNEL NFS4 SERVER RESUMED',flush=True)
                 client.expect(b'NFS4_MID_RESTORED_EXACTLY',timeout=210)
+                print('PASS SINGLE BTRFS PRODUCER PID', (c/'share/mid-producer-pids').read_text().strip(), flush=True)
+                print('NFS4_RESULT', (c/'share/nfs4-result.log').read_text()[-2000:], flush=True)
                 client.expect(b'MID_SCRIPT_END',timeout=40)
                 client.expect(b'localhost:~#',timeout=20)
                 print('PASS KERNEL NFS4 LIVE PAUSE RETRY NATIVE RESTORE',flush=True)
@@ -218,6 +242,9 @@ def main():
                 server.expect(pexpect.EOF,timeout=45)
             except BaseException:
                 sf.flush();cf.flush()
+                if (c/'share/nfs4-result.log').exists():
+                    print("MID_SEND_LOG", (c/'share/nfs4-result.log').read_text()[-4000:], flush=True)
+                print("OBJECTS", count_objects(s/'share/object-count.txt'), flush=True)
                 for label, logfile in [('SERVER',base/'server-console.log'),('CLIENT',base/'client-console.log')]:
                     print(label+'_LOG',logfile.read_bytes()[-3500:].decode('utf8','replace'),flush=True)
                 raise

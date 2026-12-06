@@ -343,6 +343,21 @@ jobs:
             --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" \
             --iso "$RUNNER_TEMP/alpine.iso" \
             --temp-root "$RUNNER_TEMP"
+      - name: Native restore fidelity and full-destination failure
+        run: |
+          /usr/bin/python3 transport/tests/vm/e2e_alpine_btrfs.py \
+            --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" \
+            --iso "$RUNNER_TEMP/alpine.iso" --temp-root "$RUNNER_TEMP"
+      - name: Real kernel NFSv4 interruption with one live Btrfs producer
+        run: |
+          /usr/bin/python3 transport/tests/vm/e2e_nfs4_kernel_fault.py \
+            --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" \
+            --iso "$RUNNER_TEMP/alpine.iso" --temp-root "$RUNNER_TEMP"
+      - name: Real SMB3.1.1 interruption with one live Btrfs producer
+        run: |
+          /usr/bin/python3 transport/tests/vm/e2e_smb_network_fault.py \
+            --binary "$GITHUB_WORKSPACE/prebuilt/harbor-transport" \
+            --iso "$RUNNER_TEMP/alpine.iso"
       - name: Two isolated Linux QEMU guests sharing one CAS
         run: |
           python3 tests/qa_multimachine_two_qemu.py \

@@ -1,5 +1,7 @@
 # Harbor: durable jobs and calendar scheduling (2026-10-22)
 
+> Historical behavior of the October release. The December 6 candidate deliberately supersedes automatic reboot retries and missed-run catch-up. See [current technical reference](TECHNICAL.md) and [candidate qualification](validation/QA_RESILIENT_SEND_2026-12-06.md).
+
 ## Scope
 
 A manual CAS backup can now be launched as a persistent systemd service instance.

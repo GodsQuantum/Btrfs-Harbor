@@ -157,6 +157,18 @@ class CasScheduleTests(unittest.TestCase):
         self.assertTrue(verified)
         self.assertTrue(all('timeout' not in kwargs for kwargs in verified))
 
+    def test_machine_parent_skips_unarchived_uuid_probes_and_uses_owner(self):
+        self.profile.machine = "test-host"
+        available = [(12, Path("/snap12")), (11, Path("/snap11")), (10, Path("/snap10"))]
+        identity = "10e91316-632c-435f-9275-acfb760017db"
+        archives = [{"name": "m@test-host@snap-root-10-timestamp-id", "source_uuid": identity}]
+        with patch.object(cas, "snapshot_uuid", return_value=identity) as probe, \
+             patch.object(cas.subprocess, "run") as run:
+            args = cas.build_machine_send(self.profile, available, archives, "harbor-transport")
+        self.assertEqual([x.args[0] for x in probe.call_args_list], [Path("/snap12"), Path("/snap10")])
+        self.assertEqual(run.call_args.kwargs["env"]["PKEXEC_UID"], "1000")
+        self.assertIn("/snap10", args)
+
     def test_run_inherits_authenticated_uid(self):
         with patch.object(cas,'build_send',return_value=['harbor-transport','send','--repo','/mnt/backup']),patch.object(cas.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as run:
             self.assertEqual(cas.run_cas_profile(self.profile),0)

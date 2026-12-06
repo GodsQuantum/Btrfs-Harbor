@@ -2,19 +2,18 @@
 Description=Btrfs Assistant Harbor durable manual backup %i
 Wants=network-online.target btrfs-assistant-harbor-progress.service
 After=network-online.target remote-fs.target
-StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 ExecStart=/usr/bin/btrfs-assistant-harbor-job run --id %i
-Restart=on-failure
-RestartSec=90s
+Restart=no
+Nice=10
+IOSchedulingClass=idle
+IOWeight=10
+CPUWeight=25
 TimeoutStartSec=infinity
 TimeoutStopSec=20s
 KillMode=control-group
 UMask=0077
 NoNewPrivileges=true
 Environment=PYTHONUNBUFFERED=1
-
-[Install]
-WantedBy=multi-user.target

@@ -155,6 +155,20 @@ if [[ "$SAW_PROGRESS" != true ]]; then
 fi
 sudo systemctl kill --kill-whom=main --signal=SIGKILL "$UNIT"
 echo "PASS SUPERVISED_JOB_SIGKILL_IN_PROGRESS"
+# Producer loss is not a network retry. A killed job must stay stopped until
+# the desktop owner explicitly requests a new attempt.
+for step in $(seq 1 30); do
+    if ! sudo systemctl is-active --quiet "$UNIT"; then break; fi
+    sleep 1
+done
+if sudo systemctl is-active --quiet "$UNIT"; then
+    echo "FAIL_JOB_STILL_ACTIVE_AFTER_SIGKILL"; exit 1
+fi
+test "$(sudo systemctl show "$UNIT" -p Restart --value)" = "no"
+test "$(sudo systemctl is-enabled "$UNIT" 2>/dev/null || true)" != "enabled"
+sudo env PKEXEC_UID="$RUN_UID" /usr/bin/btrfs-assistant-harbor-job list | python3 -c 'import json,sys; assert any(j["id"]==sys.argv[1] and j["state"]=="interrupted" for j in json.load(sys.stdin))' "$ID"
+echo "PASS CRASH_REQUIRES_EXPLICIT_RESUME"
+sudo env PKEXEC_UID="$RUN_UID" /usr/bin/btrfs-assistant-harbor-job resume --id "$ID"
 STATE=""
 for step in $(seq 1 160); do
     STATE="$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' \
@@ -176,7 +190,7 @@ fi
 echo "PASS SYSTEMD_COMPLETED_AFTER_GUI_CLOSE"
 ATTEMPTS="$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["attempts"])' "$JOB_FILE")"
 test "$ATTEMPTS" -ge 2
-echo "PASS SYSTEMD_RESTART_AFTER_SIGKILL attempts=$ATTEMPTS"
+echo "PASS EXPLICIT_RESUME_AFTER_SIGKILL attempts=$ATTEMPTS"
 ARCHIVE="$(sudo python3 -c 'import sys;sys.path.insert(0,"/usr/bin");from importlib.machinery import SourceFileLoader; mod=SourceFileLoader("manual_jobs","/usr/bin/btrfs-assistant-harbor-job").load_module(); print(mod.recorded_archive(mod.load(sys.argv[1])))' "$ID")"
 sudo env PKEXEC_UID="$RUN_UID" /usr/bin/harbor-transport verify-stream \
     --repo "$WORK/nfs" --name "$ARCHIVE"

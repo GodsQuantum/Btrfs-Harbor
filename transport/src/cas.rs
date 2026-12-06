@@ -1,6 +1,7 @@
 //! Experimental Btrfs stream CAS. Immutable verified objects; no published
 //! manifest until EOF and the producer reports successful completion.
 //! Does NOT mutate Snapper metadata, mounts or existing Harbor backups.
+use crate::retry::{RetryOutcome, is_transient};
 use anyhow::{Context, Result, anyhow, ensure};
 use fastcdc::v2020::StreamCDC;
 use fs2::FileExt;
@@ -82,6 +83,66 @@ pub struct GcPlan {
 pub struct Repository {
     root: PathBuf,
     id: Uuid,
+}
+
+/// One bounded retry budget for a single live stream. Only repository
+/// operations are replayable; the source reader never goes inside a retry.
+pub struct IngestSession<'a> {
+    remaining: u32,
+    retries: u32,
+    gate: &'a mut dyn FnMut() -> Result<()>,
+    wait: &'a mut dyn FnMut(u64),
+    lease: Option<File>,
+    #[cfg(test)]
+    fault: Option<Box<dyn FnMut() -> Result<()> + 'a>>,
+}
+
+impl<'a> IngestSession<'a> {
+    pub fn new(
+        retries: u32,
+        gate: &'a mut dyn FnMut() -> Result<()>,
+        wait: &'a mut dyn FnMut(u64),
+    ) -> Self {
+        Self {
+            remaining: retries,
+            retries: 0,
+            gate,
+            wait,
+            lease: None,
+            #[cfg(test)]
+            fault: None,
+        }
+    }
+
+    fn run<T>(&mut self, repo: &Repository, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        loop {
+            let result = (|| {
+                if self.lease.is_none() {
+                    (self.gate)()?;
+                    self.lease = Some(repo.lock()?);
+                    repo.guard()?;
+                }
+                #[cfg(test)]
+                if let Some(fault) = self.fault.as_mut() {
+                    fault()?;
+                }
+                operation()
+            })();
+            match result {
+                Err(error) if self.remaining > 0 && is_transient(&error) => {
+                    // A stale network lease cannot establish exclusion.
+                    // Reopen and recheck identity before retrying; final
+                    // readback checks every earlier chunk under the new lease.
+                    self.lease.take();
+                    let delay = (1u64 << self.retries.min(6)).min(60);
+                    self.remaining -= 1;
+                    self.retries += 1;
+                    (self.wait)(delay);
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -468,10 +529,27 @@ impl Repository {
         }
         unreachable!("bounded CIFS readback retry returned on final attempt")
     }
-    fn inspect_existing_object(&self, hash: &str, raw_size: usize) -> Result<Entry> {
+    fn inspect_existing_object(&self, hash: &str, raw_size: usize) -> Result<Option<Entry>> {
         self.guard()?;
-        let path = self.object_path(hash, false)?;
-        let fd = open_regular(&path)?;
+        ensure!(valid_hash(hash), "invalid object digest");
+        let path = self
+            .root
+            .join("objects")
+            .join(&hash[..2])
+            .join(format!("{hash}.zst"));
+        let fd = match open_regular(&path) {
+            Ok(fd) => fd,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         ensure!(
             fd.metadata()?.len() <= (MAX_CHUNK * 2) as u64,
             "existing compressed chunk exceeds safety limit"
@@ -486,12 +564,12 @@ impl Repository {
             raw.len() == raw_size && blake3::hash(&raw).to_hex().as_str() == hash,
             "existing compressed chunk raw BLAKE3 mismatch"
         );
-        Ok(Entry {
+        Ok(Some(Entry {
             hash: hash.to_string(),
             raw_size,
             zstd_sha256: hex_digest(&stored),
             zstd_size: stored.len(),
-        })
+        }))
     }
 
     /// Repository-side read lease, held for the *entire* restoration.
@@ -861,13 +939,7 @@ impl Repository {
         stream: R,
         eof_success: F,
     ) -> Result<IngestStats> {
-        self.ingest_inner(
-            name,
-            stream,
-            eof_success,
-            None,
-            &mut |_: u64, _: u64, _: u64| {},
-        )
+        self.ingest_without_retry(name, stream, eof_success, None, &mut |_, _, _| {})
     }
 
     pub fn ingest_snapshot<R: Read, F: FnOnce() -> bool>(
@@ -877,17 +949,11 @@ impl Repository {
         eof_success: F,
         identity: SnapshotIdentity,
     ) -> Result<IngestStats> {
-        self.ingest_inner(
-            name,
-            stream,
-            eof_success,
-            Some(identity),
-            &mut |_: u64, _: u64, _: u64| {},
-        )
+        self.ingest_without_retry(name, stream, eof_success, Some(identity), &mut |_, _, _| {})
     }
 
-    /// Report bytes already read from the Btrfs send stream (not destination
-    /// bytes and not a forecast of final compressed size).
+    /// Report bytes consumed from the source stream, new compressed bytes,
+    /// and verified reused compressed bytes (not kernel/network I/O counters).
     pub fn ingest_snapshot_with_progress<R: Read, F: FnOnce() -> bool, P: FnMut(u64, u64, u64)>(
         &self,
         name: &str,
@@ -896,7 +962,45 @@ impl Repository {
         identity: SnapshotIdentity,
         mut progress: P,
     ) -> Result<IngestStats> {
-        self.ingest_inner(name, stream, eof_success, Some(identity), &mut progress)
+        self.ingest_without_retry(name, stream, eof_success, Some(identity), &mut progress)
+    }
+
+    fn ingest_without_retry<R: Read, F: FnOnce() -> bool>(
+        &self,
+        name: &str,
+        stream: R,
+        eof_success: F,
+        identity: Option<SnapshotIdentity>,
+        progress: &mut dyn FnMut(u64, u64, u64),
+    ) -> Result<IngestStats> {
+        let mut gate = || Ok(());
+        let mut wait = |_| {};
+        let mut session = IngestSession::new(0, &mut gate, &mut wait);
+        self.ingest_inner(name, stream, eof_success, identity, progress, &mut session)
+    }
+
+    pub fn ingest_snapshot_with_retry<R: Read, F: FnOnce() -> bool, P: FnMut(u64, u64, u64)>(
+        &self,
+        name: &str,
+        stream: R,
+        eof_success: F,
+        identity: SnapshotIdentity,
+        mut progress: P,
+        mut session: IngestSession<'_>,
+    ) -> Result<RetryOutcome<IngestStats>> {
+        ensure!(session.remaining <= 100, "retry bound exceeded");
+        let value = self.ingest_inner(
+            name,
+            stream,
+            eof_success,
+            Some(identity),
+            &mut progress,
+            &mut session,
+        )?;
+        Ok(RetryOutcome {
+            value,
+            retries: session.retries,
+        })
     }
 
     fn ingest_inner<R: Read, F: FnOnce() -> bool>(
@@ -906,21 +1010,21 @@ impl Repository {
         eof_success: F,
         identity: Option<SnapshotIdentity>,
         progress: &mut dyn FnMut(u64, u64, u64),
+        session: &mut IngestSession<'_>,
     ) -> Result<IngestStats> {
-        let _lock = self.lock()?;
-        if let Some((machine, _)) = Self::machine_parts(name)? {
-            let machines = self.root.join("machines");
-            ensure_subdir(&self.root, "machines")?;
-            let home = machines.join(machine);
-            ensure_subdir(&machines, machine)?;
-            let manifests = home.join("manifests");
-            ensure_subdir(&home, "manifests")?;
-            checked_real_directory(&manifests)?;
-        }
-        let manifest_path = self.manifest_path(name)?;
-        if let Some(ref identity) = identity {
-            self.validate_snapshot_identity(name, identity)?;
-        }
+        let manifest_path = session.run(self, || {
+            if let Some((machine, _)) = Self::machine_parts(name)? {
+                let machines = self.root.join("machines");
+                ensure_subdir(&self.root, "machines")?;
+                let home = machines.join(machine);
+                ensure_subdir(&machines, machine)?;
+                ensure_subdir(&home, "manifests")?;
+            }
+            if let Some(ref identity) = identity {
+                self.validate_snapshot_identity(name, identity)?;
+            }
+            self.manifest_path(name)
+        })?;
         let mut raw_digest = Sha256::new();
         let mut raw_size = 0u64;
         let mut uploaded_bytes = 0u64;
@@ -928,6 +1032,8 @@ impl Repository {
         let mut entries = Vec::new();
         let mut new_objects = 0usize;
         let mut reused_objects = 0usize;
+        // StreamCDC owns a bounded buffer. When repository I/O stalls it
+        // is not advanced; the OS pipe applies backpressure to btrfs send.
         let cdc = StreamCDC::new(stream, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK);
         for chunk in cdc {
             let chunk = chunk.context("source stream read failed")?;
@@ -941,30 +1047,52 @@ impl Repository {
                 .checked_add(chunk.data.len() as u64)
                 .ok_or_else(|| anyhow!("raw size overflow"))?;
             let hash = blake3::hash(&chunk.data).to_hex().to_string();
-            // Level 1 is the throughput-oriented default. Existing chunks are
-            // accepted by their *decoded* BLAKE3 rather than zstd bytes;
-            // zstd versions/levels may encode identical data differently.
-            let packed = zstd::bulk::compress(&chunk.data, 1)?;
-            let mut entry = Entry {
-                hash: hash.clone(),
-                raw_size: chunk.data.len(),
-                zstd_sha256: hex_digest(&packed),
-                zstd_size: packed.len(),
-            };
-            self.guard()?;
-            let path = self.object_path(&hash, true)?;
-            let directory = path.parent().context("object has no parent")?;
-            if write_unique(
-                directory,
-                path.file_name().unwrap().to_str().unwrap(),
-                &packed,
-            )? {
+            // The currently processed raw chunk and its optional compressed
+            // representation are kept across a transport retry. Already
+            // present objects need neither recompression nor a temp write.
+            let mut packed: Option<(Vec<u8>, Entry)> = None;
+            let (entry, created) = session.run(self, || {
+                if let Some(existing) = self.inspect_existing_object(&hash, chunk.data.len())? {
+                    if packed.is_some() {
+                        // A prior publish may have succeeded before fsync
+                        // failed. Establish directory durability on retry.
+                        let path = self.object_path(&hash, false)?;
+                        checked_dir_open(path.parent().unwrap())?.sync_all()?;
+                    }
+                    return Ok((existing, false));
+                }
+                if packed.is_none() {
+                    let bytes = zstd::bulk::compress(&chunk.data, 1)?;
+                    let entry = Entry {
+                        hash: hash.clone(),
+                        raw_size: chunk.data.len(),
+                        zstd_sha256: hex_digest(&bytes),
+                        zstd_size: bytes.len(),
+                    };
+                    packed = Some((bytes, entry));
+                }
+                let (bytes, entry) = packed.as_ref().unwrap();
+                self.guard()?;
+                let path = self.object_path(&hash, true)?;
+                let directory = path.parent().context("object has no parent")?;
+                if write_unique(
+                    directory,
+                    path.file_name().unwrap().to_str().unwrap(),
+                    bytes,
+                )? {
+                    Ok((entry.clone(), true))
+                } else {
+                    let existing = self
+                        .inspect_existing_object(&hash, chunk.data.len())?
+                        .context("existing content-addressed object disappeared")?;
+                    checked_dir_open(directory)?.sync_all()?;
+                    Ok((existing, false))
+                }
+            })?;
+            if created {
                 new_objects += 1;
-                uploaded_bytes = uploaded_bytes.saturating_add(packed.len() as u64);
+                uploaded_bytes = uploaded_bytes.saturating_add(entry.zstd_size as u64);
             } else {
-                entry = self
-                    .inspect_existing_object(&hash, chunk.data.len())
-                    .context("existing content-addressed object differs or is corrupt")?;
                 reused_objects += 1;
                 reused_bytes = reused_bytes.saturating_add(entry.zstd_size as u64);
             }
@@ -975,26 +1103,7 @@ impl Repository {
             eof_success(),
             "producer did not confirm successful EOF; no manifest published"
         );
-        self.guard()?;
         let hexsha = format!("{:x}", raw_digest.finalize());
-        // The receiver can acknowledge a completed write and subsequently
-        // expose different bytes after a real NFS/SMB interruption. Re-read
-        // ALL committed objects and the ordered stream from the repository
-        // before publishing an immutable manifest. The readback is a
-        // deliberate integrity-over-throughput tradeoff for this release.
-        let is_cifs = crate::mount_probe::actual_filesystem(&self.root)? == "cifs";
-        let mut readback_sha256 = Sha256::new();
-        for entry in &entries {
-            readback_sha256.update(
-                self.read_object_before_commit(entry, is_cifs)
-                    .context("remote object readback failed; archive not committed")?,
-            );
-        }
-        ensure!(
-            format!("{:x}", readback_sha256.finalize()) == hexsha,
-            "remote readback stream SHA-256 mismatch; archive not committed"
-        );
-        self.guard()?;
         let manifest = Manifest {
             format: 1,
             repository: self.id,
@@ -1006,7 +1115,38 @@ impl Repository {
         };
         let data = serde_json::to_vec(&manifest)?;
         ensure!((data.len() as u64) <= MAX_MANIFEST, "manifest too large");
-        if manifest_path.exists() || manifest_path.is_symlink() {
+        // If a lease was lost, local GC could have reclaimed an unpublished
+        // object. Read back the entire stream and revalidate the parent under
+        // the SAME lease used to publish. A finalization retry never reads
+        // from the producer, but must repeat remote readback for safety.
+        session.run(self, || {
+            self.guard()?;
+            if let Some(ref identity) = manifest.identity {
+                self.validate_snapshot_identity(name, identity)?;
+            }
+            let is_cifs = crate::mount_probe::actual_filesystem(&self.root)? == "cifs";
+            let mut readback_sha256 = Sha256::new();
+            for entry in &manifest.objects {
+                readback_sha256.update(
+                    self.read_object_before_commit(entry, is_cifs)
+                        .context("remote object readback failed; archive not committed")?,
+                );
+            }
+            ensure!(
+                format!("{:x}", readback_sha256.finalize()) == hexsha,
+                "remote readback stream SHA-256 mismatch; archive not committed"
+            );
+            self.guard()?;
+            if !manifest_path.exists()
+                && !manifest_path.is_symlink()
+                && write_unique(
+                    manifest_path.parent().unwrap(),
+                    manifest_path.file_name().unwrap().to_str().unwrap(),
+                    &data,
+                )?
+            {
+                return Ok(());
+            }
             let previous = self.load_manifest(name)?;
             ensure!(
                 previous.raw_sha256 == manifest.raw_sha256
@@ -1015,22 +1155,9 @@ impl Repository {
                     && previous.identity == manifest.identity,
                 "existing manifest differs; will not overwrite archive"
             );
-        } else {
-            let created = write_unique(
-                manifest_path.parent().unwrap(),
-                manifest_path.file_name().unwrap().to_str().unwrap(),
-                &data,
-            )?;
-            if !created {
-                let previous = self.load_manifest(name)?;
-                ensure!(
-                    previous.raw_sha256 == manifest.raw_sha256
-                        && previous.objects == manifest.objects
-                        && previous.identity == manifest.identity,
-                    "existing manifest differs"
-                );
-            }
-        }
+            checked_dir_open(manifest_path.parent().unwrap())?.sync_all()?;
+            Ok(())
+        })?;
         Ok(IngestStats {
             new_objects,
             reused_objects,
@@ -1107,6 +1234,66 @@ mod network_manifest_tests {
     impl Read for FailingRemoteRead {
         fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::from_raw_os_error(11))
+        }
+    }
+
+    #[test]
+    fn transient_store_fault_preserves_producer_and_verified_prefix() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::initialize(temp.path()).unwrap();
+        // Inject a temporary I/O error after some data has already been
+        // consumed. The producer's Read instance is not seekable/restartable.
+        for percent in [10, 50, 90] {
+            let input = vec![percent as u8; 20 * 1024 * 1024];
+            let read_bytes = Rc::new(Cell::new(0usize));
+            struct Counted<'a> {
+                data: &'a [u8],
+                bytes: Rc<Cell<usize>>,
+            }
+            impl Read for Counted<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let n = self.data.read(buf)?;
+                    self.bytes.set(self.bytes.get() + n);
+                    Ok(n)
+                }
+            }
+            let counter = read_bytes.clone();
+            let fault = Cell::new(false);
+            let mut gate = || Ok(());
+            let mut wait = |_| {};
+            let mut session = IngestSession::new(3, &mut gate, &mut wait);
+            session.fault = Some(Box::new(|| {
+                if !fault.get() && counter.get() >= input.len() * percent / 100 {
+                    fault.set(true);
+                    return Err(io::Error::from_raw_os_error(libc::EIO).into());
+                }
+                Ok(())
+            }));
+            let name = format!("fault-{percent}");
+            let source = Counted {
+                data: &input,
+                bytes: read_bytes.clone(),
+            };
+            let stats = repo
+                .ingest_inner(
+                    &name,
+                    source,
+                    || true,
+                    None,
+                    &mut |_, _, _| {},
+                    &mut session,
+                )
+                .unwrap();
+            assert!(fault.get(), "fault must actually occur");
+            assert_eq!(session.retries, 1);
+            drop(session);
+            assert_eq!(read_bytes.get(), input.len(), "no producer replay");
+            assert!(stats.new_objects > 0);
+            let mut restored = Vec::new();
+            repo.recover_into(&name, &mut restored).unwrap();
+            assert_eq!(restored, input);
         }
     }
 

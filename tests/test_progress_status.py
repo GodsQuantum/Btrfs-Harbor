@@ -65,6 +65,37 @@ class ProgressTests(unittest.TestCase):
                 " bytes: 0 0 0 0 0 456 0 0\n")
             self.assertEqual(p.nfs_write_counter("/mnt/Cloud9/backup-local/Workstations", path), 456)
 
+    def test_inactive_legacy_job_is_interrupted_without_source_or_network_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "status"
+            with patch.object(p, "all_jobs", return_value=[self.sample()]), \
+                    patch.object(p, "machine_live_status", return_value={}), \
+                    patch.object(p, "nfs_write_counter") as network, \
+                    patch.object(p.subprocess, "run") as commands:
+                p.observe(once=True, dest=dest, service=lambda _: False)
+                network.assert_not_called()
+                commands.assert_not_called()
+            observed = json.loads((dest / "1000.json").read_text())["jobs"][0]
+            self.assertEqual(observed["state"], "interrupted")
+            self.assertIsNone(observed["snapshot_bytes_estimate"])
+
+    def test_batch_status_query_keeps_older_active_job_visible(self):
+        import uuid
+        active = self.sample()
+        recent = [dict(active, id=str(uuid.uuid4()), created=100+i)
+                  for i in range(p.MAX_JOBS + 3)]
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "status"
+            with patch.object(p, "all_jobs", return_value=[active] + recent), \
+                    patch.object(p, "active_job_ids", return_value={active["id"]}) as batch, \
+                    patch.object(p, "machine_live_status", return_value={}), \
+                    patch.object(p, "nfs_write_counter", return_value=None):
+                p.observe(once=True, dest=dest)
+                batch.assert_called_once_with()
+            jobs = json.loads((dest / "1000.json").read_text())["jobs"]
+            self.assertEqual(len(jobs), p.MAX_JOBS)
+            self.assertEqual([x["id"] for x in jobs if x["state"] == "running"], [active["id"]])
+
     def test_public_status_file_is_atomic_and_minimal(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "status"

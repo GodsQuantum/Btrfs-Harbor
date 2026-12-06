@@ -201,13 +201,21 @@ QString profileIdForEngine(const QString &config, const QString &target, bool ca
 QStringList scheduleInstallerArguments(const QString &config, const QString &target,
                                        const QString &frequency, bool allowLocal, bool cas, const QString &machine,
                                         const QString &at, const QStringList &weekdays,
-                                        bool catchUp, bool powerOffAfterSuccess) {
+                                        bool catchUp, bool powerOffAfterSuccess,
+                                        const QString &windowStart, const QString &windowEnd) {
     if (profileIdForEngine(config,target,cas,machine).isEmpty() ||
         (frequency != QLatin1String("hourly") && frequency != QLatin1String("daily") &&
          frequency != QLatin1String("weekly"))) return {};
     static const QRegularExpression clock(QStringLiteral("^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"));
     const QStringList validDays{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
     if (!at.isEmpty() && !clock.match(at).hasMatch()) return {};
+    if (!clock.match(windowStart).hasMatch() || !clock.match(windowEnd).hasMatch() ||
+        windowStart == windowEnd) return {};
+    if (!at.isEmpty() && frequency != QLatin1String("hourly")) {
+        const bool inside = windowStart < windowEnd ? at >= windowStart && at < windowEnd
+                                                    : at >= windowStart || at < windowEnd;
+        if (!inside) return {};
+    }
     if (!weekdays.isEmpty() && (frequency != QLatin1String("weekly") || at.isEmpty())) return {};
     QStringList checkedDays;
     for (const auto &day : weekdays) {
@@ -225,6 +233,7 @@ QStringList scheduleInstallerArguments(const QString &config, const QString &tar
     if (!at.isEmpty()) args << QStringLiteral("--at") << at;
     if (!checkedDays.isEmpty()) args << QStringLiteral("--weekdays") << checkedDays.join(QLatin1Char(','));
     if (!catchUp) args << QStringLiteral("--no-catch-up");
+    args << QStringLiteral("--window-start") << windowStart << QStringLiteral("--window-end") << windowEnd;
     if (powerOffAfterSuccess) args << QStringLiteral("--poweroff-after-success");
     if (allowLocal) args << QStringLiteral("--allow-local");
     return args;

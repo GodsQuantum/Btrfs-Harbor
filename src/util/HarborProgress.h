@@ -112,7 +112,7 @@ inline QString overview(const QJsonObject &obj, bool tooltip = false) {
     lines << (remaining.isDouble()
         ? pick("To analyze (estimated)", "Reste à analyser (estimé)", "预计剩余分析")
                   + QStringLiteral(": ~") + size(remaining.toDouble())
-        : pick("Total stream: calculating", "Volume total : calcul en cours", "总量估算中"));
+        : pick("Total stream: unknown", "Volume total : inconnu", "数据流总量未知"));
     if (uploaded.isDouble()) {
         lines << pick("New data sent", "Nouvelles données envoyées", "已发送新数据")
                   + QStringLiteral(": ") + size(uploaded.toDouble());
@@ -137,7 +137,7 @@ inline QString overview(const QJsonObject &obj, bool tooltip = false) {
     lines << (eta.isDouble()
         ? pick("ETA (estimated)", "Temps restant (estimé)", "预计剩余时间")
                    + QStringLiteral(": ~") + duration(static_cast<qint64>(eta.toDouble()))
-        : pick("ETA: calculating", "Temps restant : calcul en cours", "预计时间计算中"));
+        : pick("ETA unavailable", "Temps restant : indisponible", "预计剩余时间未知"));
     return lines.join(tooltip ? QStringLiteral("\n") : QStringLiteral("  |  "));
 }
 }

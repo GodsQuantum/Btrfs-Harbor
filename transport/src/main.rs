@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use harbor_transport::cas::{Repository, SnapshotIdentity};
+use harbor_transport::cas::{IngestSession, Repository, SnapshotIdentity};
 use harbor_transport::mount_probe::actual_filesystem;
 use harbor_transport::retry::retry_transient;
 use serde_json::json;
@@ -263,19 +263,19 @@ fn run_send(
     ensure!(retries <= 100, "retry bound exceeded");
     // The mount may already be temporarily disconnected BEFORE send starts.
     // Retry preflight rather than aborting on a transient EHOSTDOWN.
-    let expected_repo_id = retry_transient(
+    let preflight = retry_transient(
         retries,
         || {
             let _owner = RepoAccess::begin()?;
             gate_target(repo_root, allow_local)?;
-            Ok(Repository::open(repo_root)?.id())
+            Repository::open(repo_root)
         },
         |seconds| {
             eprintln!("Network repository unavailable during preflight; retry after {seconds}s");
             thread::sleep(Duration::from_secs(seconds));
         },
-    )?
-    .value;
+    )?;
+    let fresh = preflight.value;
     let source_uuid = readonly_btrfs_uuid(snapshot)?;
     let parent_uuid = match parent {
         Some(p) => Some(readonly_btrfs_uuid(p)?),
@@ -290,84 +290,57 @@ fn run_send(
         parent_archive: parent_archive.map(str::to_owned),
         protocol: 2,
     };
-    let outcome = retry_transient(
-        retries,
-        || {
-            let fresh = {
-                let _owner = RepoAccess::begin()?;
-                gate_target(repo_root, allow_local)?;
-                // Reopen after a temporary NFS/SMB connection failure.
-                Repository::open(repo_root)?
-            };
-            ensure!(
-                fresh.id() == expected_repo_id,
-                "repository identity changed across reconnect"
-            );
-            if let Some(parent_name) = parent_archive {
-                let _owner = RepoAccess::begin()?;
-                let archived = fresh.snapshot_identity(parent_name)?.ok_or_else(|| {
-                    anyhow::anyhow!("incremental parent archive lacks source identity")
-                })?;
-                ensure!(
-                    Some(archived.source_uuid) == identity.parent_uuid,
-                    "incremental parent archive UUID changed or is incorrect"
-                );
-            }
-            ensure!(
-                readonly_btrfs_uuid(snapshot)? == source_uuid,
-                "source snapshot identity changed across retry"
-            );
-            if let Some(p) = parent {
-                ensure!(
-                    readonly_btrfs_uuid(p)? == parent_uuid.as_deref().unwrap_or(""),
-                    "incremental parent identity changed across retry"
-                );
-            }
-            let mut command = Command::new(BTRFS_BINARY);
-            command.arg("send").args(["--proto", "2"]);
-            if let Some(p) = parent {
-                command.arg("-p").arg(p);
-            }
-            command.arg(snapshot);
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            let mut child = command.spawn().context("cannot launch btrfs send")?;
-            let mut source = child.stdout.take().context("send stdout was not piped")?;
-            let result = {
-                let _owner = RepoAccess::begin()?;
-                let mut last_report = std::time::Instant::now();
-                fresh.ingest_snapshot_with_progress(
-                    name,
-                    &mut source,
-                    || child.wait().is_ok_and(|status| status.success()),
-                    identity.clone(),
-                    |bytes, uploaded, reused| {
-                        if last_report.elapsed() >= Duration::from_millis(750) {
-                            // Framed, parseable progress on stderr. A retry
-                            // starts at zero; the Qt UI labels this as bytes
-                            // read from source, not remote bytes committed.
-                            eprintln!("HARBOR_PROGRESS_BYTES={bytes}");
-                            eprintln!("HARBOR_PROGRESS_UPLOADED_BYTES={uploaded}");
-                            eprintln!("HARBOR_PROGRESS_REUSED_BYTES={reused}");
-                            last_report = std::time::Instant::now();
-                        }
-                    },
-                )
-            };
-            drop(source);
-            if result.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            result
-        },
-        |seconds| {
-            eprintln!("Transient transport error; retrying after {seconds}s");
+    let mut command = Command::new(BTRFS_BINARY);
+    command.arg("send").args(["--proto", "2"]);
+    if let Some(p) = parent {
+        command.arg("-p").arg(p);
+    }
+    command
+        .arg(snapshot)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command.spawn().context("cannot launch btrfs send")?;
+    let mut source = child.stdout.take().context("send stdout was not piped")?;
+    let result = (|| {
+        let _owner = RepoAccess::begin()?;
+        let mut gate = || gate_target(repo_root, allow_local);
+        let mut wait = |seconds| {
+            eprintln!("Transport interrupted; keeping Btrfs producer, retry after {seconds}s");
             thread::sleep(Duration::from_secs(seconds));
-        },
-    )?;
+        };
+        let mut last_report = std::time::Instant::now();
+        let mut last_sample = (0, 0, 0);
+        let mut progress = |bytes, uploaded, reused| {
+            last_sample = (bytes, uploaded, reused);
+            if last_report.elapsed() >= Duration::from_millis(750) {
+                eprintln!("HARBOR_PROGRESS_BYTES={bytes}");
+                eprintln!("HARBOR_PROGRESS_UPLOADED_BYTES={uploaded}");
+                eprintln!("HARBOR_PROGRESS_REUSED_BYTES={reused}");
+                last_report = std::time::Instant::now();
+            }
+        };
+        let outcome = fresh.ingest_snapshot_with_retry(
+            name,
+            &mut source,
+            || child.wait().is_ok_and(|status| status.success()),
+            identity,
+            &mut progress,
+            IngestSession::new(retries, &mut gate, &mut wait),
+        );
+        eprintln!("HARBOR_PROGRESS_BYTES={}", last_sample.0);
+        eprintln!("HARBOR_PROGRESS_UPLOADED_BYTES={}", last_sample.1);
+        eprintln!("HARBOR_PROGRESS_REUSED_BYTES={}", last_sample.2);
+        outcome
+    })();
+    drop(source);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // A dead producer cannot safely seek in a Btrfs stream. Never wrap the
+    // producer in a retry loop; a new explicit job will regenerate the stream.
+    let outcome = result?;
     let stats = outcome.value;
     println!(
         "{}",
@@ -375,7 +348,7 @@ fn run_send(
             "status": "completed", "name": name, "new_objects": stats.new_objects,
             "reused_objects": stats.reused_objects, "stream_sha256": stats.raw_sha256,
             "source_uuid": source_uuid, "parent_uuid": parent_uuid,
-            "network_retries": outcome.retries,
+            "network_retries": preflight.retries + outcome.retries,
         })
     );
     Ok(())

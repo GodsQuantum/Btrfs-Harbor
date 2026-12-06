@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
+import signal
 import json
 import os
 from pathlib import Path
@@ -38,8 +40,10 @@ class Profile:
     machine: str | None = None
     calendar_at: str | None = None
     weekdays: tuple[str, ...] = ()
-    catch_up: bool = True
+    catch_up: bool = False
     poweroff_after_success: bool = False
+    window_start: str = "00:00"
+    window_end: str = "06:00"
 
     def __post_init__(self) -> None:
         if not isinstance(self.config, str) or CONFIG_RE.fullmatch(self.config) is None:
@@ -60,6 +64,10 @@ class Profile:
             raise ValueError("Invalid or duplicated weekdays")
         if self.weekdays and (self.frequency != "weekly" or self.calendar_at is None):
             raise ValueError("Weekdays need a weekly schedule with a specific time")
+        if (not CALENDAR_TIME_RE.fullmatch(self.window_start) or
+                not CALENDAR_TIME_RE.fullmatch(self.window_end) or
+                self.window_start == self.window_end):
+            raise ValueError("Invalid backup window (distinct HH:MM start and end)")
         if type(self.catch_up) is not bool:
             raise ValueError("catch_up must be a boolean")
         if type(self.poweroff_after_success) is not bool:
@@ -105,8 +113,10 @@ class Profile:
             payload["calendar_at"] = self.calendar_at
         if self.weekdays:
             payload["weekdays"] = list(self.weekdays)
-        if not self.catch_up:
-            payload["catch_up"] = False
+        # Keep the legacy field readable, but new units never catch up.
+        payload["catch_up"] = self.catch_up
+        payload["window_start"] = self.window_start
+        payload["window_end"] = self.window_end
         if self.poweroff_after_success:
             payload["poweroff_after_success"] = True
         return payload
@@ -117,8 +127,10 @@ class Profile:
             raise ValueError("Unsupported or damaged profile")
         calendar = dict(calendar_at=data.get("calendar_at"),
                         weekdays=tuple(data.get("weekdays", [])),
-                        catch_up=data.get("catch_up", True),
-                        poweroff_after_success=data.get("poweroff_after_success", False))
+                        catch_up=data.get("catch_up", False),
+                        poweroff_after_success=data.get("poweroff_after_success", False),
+                        window_start=data.get("window_start", "00:00"),
+                        window_end=data.get("window_end", "06:00"))
         if data["version"] == 1:
             profile = cls(data["config"], data["target"], data["frequency"],
                           data["allow_local"], **calendar)
@@ -150,13 +162,16 @@ def service_unit(profile: Profile, script_path: str) -> str:
 Description=Btrfs Assistant Harbor remote snapshot transfer {profile.profile_id}
 Wants=network-online.target
 After=network-online.target remote-fs.target
-StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 {script_path} run --profile-id {profile.profile_id}
-Restart=on-failure
-RestartSec=60s
+Restart=no
+Nice=10
+IOSchedulingClass=idle
+IOWeight=10
+CPUWeight=25
+KillMode=control-group
 NoNewPrivileges=true
 TimeoutStartSec=infinity
 """
@@ -183,7 +198,7 @@ Description=Btrfs Assistant Harbor scheduled send {profile.profile_id}
 
 [Timer]
 OnCalendar={calendar}
-Persistent={'true' if profile.catch_up else 'false'}
+Persistent=false
 RandomizedDelaySec=0
 AccuracySec=1min
 WakeSystem=false
@@ -192,6 +207,22 @@ Unit=btrfs-assistant-harbor-{profile.profile_id}.service
 [Install]
 WantedBy=timers.target
 """
+
+
+def window_remaining(profile: Profile, now: datetime | None = None) -> int:
+    now = now or datetime.now()
+    minute = now.hour * 60 + now.minute
+    start_h, start_m = map(int, profile.window_start.split(":"))
+    end_h, end_m = map(int, profile.window_end.split(":"))
+    start = start_h * 60 + start_m
+    end = end_h * 60 + end_m
+    elapsed = (minute - start) % 1440
+    length = (end - start) % 1440
+    return max(0, (length - elapsed) * 60 - now.second) if elapsed < length else 0
+
+
+def in_window(profile: Profile, now: datetime | None = None) -> bool:
+    return window_remaining(profile, now) > 0
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -273,6 +304,40 @@ def list_profiles(config_dir: Path = CONFIG_DIR) -> list[dict]:
             continue
         output.append(profile.as_dict())
     return output
+
+
+def migrate_generated_units(config_dir: Path, unit_dir: Path, script_path: str) -> dict:
+    """Update only byte-identical generated units. Never start, stop or enable them."""
+    changed, skipped = [], []
+    for data in list_profiles(config_dir):
+        profile = Profile.from_dict(data)
+        prefix = "btrfs-assistant-harbor-" + profile.profile_id
+        service = service_unit(profile, script_path)
+        legacy_service = service.replace(
+            "After=network-online.target remote-fs.target\n",
+            "After=network-online.target remote-fs.target\nStartLimitIntervalSec=0\n",
+        ).replace(
+            "Restart=no\nNice=10\nIOSchedulingClass=idle\nIOWeight=10\nCPUWeight=25\nKillMode=control-group",
+            "Restart=on-failure\nRestartSec=60s",
+        )
+        timer = timer_unit(profile, profile.frequency)
+        for suffix, current, old in (
+            (".service", service, legacy_service),
+            (".timer", timer, timer.replace("Persistent=false", "Persistent=true")),
+        ):
+            path = unit_dir / (prefix + suffix)
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+                skipped.append(path.name)
+                continue
+            existing = path.read_text()
+            if existing == current:
+                continue
+            if existing == old:
+                _write_atomic(path, current.encode())
+                changed.append(path.name)
+            else:
+                skipped.append(path.name)
+    return {"updated_units": changed, "custom_or_missing_units": skipped}
 
 
 def completed_archive_fingerprint(profile: Profile) -> frozenset[tuple[str, int, int]]:
@@ -358,7 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     install.add_argument("--frequency", choices=sorted(FREQUENCIES), required=True)
     install.add_argument("--at", help="24-hour wall clock HH:MM")
     install.add_argument("--weekdays", default="", help="Comma-separated Mon,Tue,...,Sun")
-    install.add_argument("--no-catch-up", action="store_true")
+    install.add_argument("--no-catch-up", action="store_true",
+                         help="Compatibility flag; missed runs never catch up")
+    install.add_argument("--window-start", default="00:00")
+    install.add_argument("--window-end", default="06:00")
     install.add_argument("--poweroff-after-success", action="store_true",
                          help="Use systemd native post-success action to shut down")
     install.add_argument("--allow-local", action="store_true")
@@ -370,7 +438,13 @@ def main(argv: list[str] | None = None) -> int:
     remove = sub.add_parser("remove")
     remove.add_argument("--profile-id", required=True)
     sub.add_parser("list")
+    sub.add_parser("migrate")
     args = parser.parse_args(argv)
+    if args.action == "migrate":
+        if os.geteuid() != 0 or "PKEXEC_UID" in os.environ:
+            parser.error("System migration is reserved to the package administrator")
+        print(json.dumps(migrate_generated_units(CONFIG_DIR, UNIT_DIR, str(Path(__file__).resolve()))))
+        return 0
     if args.action == "list":
         print(json.dumps(list_profiles()))
         return 0
@@ -390,8 +464,12 @@ def main(argv: list[str] | None = None) -> int:
         days = tuple(part.strip() for part in args.weekdays.split(",") if part.strip())
         profile = Profile(args.snapper_config, args.target, args.frequency,
                           args.allow_local, args.engine, owner_uid, args.machine,
-                          args.at, days, not args.no_catch_up,
-                          args.poweroff_after_success)
+                          args.at, days, False,
+                          args.poweroff_after_success, args.window_start, args.window_end)
+        if profile.calendar_at is not None and profile.frequency != "hourly":
+            hour, minute = map(int, profile.calendar_at.split(":"))
+            if not in_window(profile, datetime(2000, 1, 1, hour, minute)):
+                raise ValueError("Scheduled start is outside the configured backup window")
         installed = install_profile(profile, CONFIG_DIR, UNIT_DIR, str(Path(__file__).resolve()))
         print(json.dumps({"profile": profile.profile_id, "files": [str(p) for p in installed]}))
         if args.enable:
@@ -400,7 +478,23 @@ def main(argv: list[str] | None = None) -> int:
                             f"btrfs-assistant-harbor-{profile.profile_id}.timer"], check=True)
         return 0
     profile = load_profile(args.profile_id)
-    return perform_profile(profile)
+    remaining = window_remaining(profile)
+    if not remaining:
+        print("Outside scheduled backup window; use a manual job to start now", flush=True)
+        return 0
+    # In a systemd service, expiry stops the service and its entire cgroup,
+    # including the producer. No timer or watchdog process is added.
+    def expire_window(_signum, _frame):
+        raise TimeoutError("Scheduled backup window ended")
+    signal.signal(signal.SIGALRM, expire_window)
+    signal.alarm(remaining)
+    try:
+        return perform_profile(profile)
+    except TimeoutError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        return 1
+    finally:
+        signal.alarm(0)
 
 
 if __name__ == "__main__":

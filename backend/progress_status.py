@@ -2,13 +2,10 @@
 """Read-only Harbor job observer publishing minimal, non-secret status to /run.
 
 This separate process never signals/restarts Btrfs send jobs. It can attach to
-a job started before this monitor was installed. Snapshot-size forecasts are
-rough bounds, NOT a second btrfs send or a promise of exact stream sizes.
+a job started before this monitor was installed. Progress comes only from job counters; never traverse a source to estimate size.
 """
 from __future__ import annotations
-import concurrent.futures
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +14,7 @@ import sys
 import time
 
 try:
-    from backend.manual_jobs import ROOT, all_jobs, RUNNING, value_after
+    from backend.manual_jobs import ROOT, all_jobs, RUNNING, active_job_ids
 except ImportError:
     # Installed /usr/bin CLI has no .py suffix; never spawn a subprocess
     # or parse sensitive job state in the unprivileged Qt process.
@@ -27,11 +24,10 @@ except ImportError:
     ROOT = legacy["ROOT"]
     all_jobs = legacy["all_jobs"]
     RUNNING = legacy["RUNNING"]
-    value_after = legacy["value_after"]
+    active_job_ids = legacy["active_job_ids"]
 
 PUBLIC = Path("/run/btrfs-assistant-harbor")
 UNIT = "btrfs-assistant-harbor-job@{}.service"
-BYTE_ROW = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+\S+")
 MAX_JOBS = 30
 GIB = 1024 ** 3
 MACHINE_UNIT = re.compile(
@@ -109,29 +105,11 @@ def machine_live_status() -> dict[int, dict]:
     return users
 
 
-def measure_snapshot(snapshot: str, timeout: int = 110) -> int | None:
-    if not snapshot.startswith("/") or "\x00" in snapshot:
-        return None
+def safe_active_jobs() -> set[str]:
     try:
-        check = subprocess.run(["btrfs", "filesystem", "du", "--raw", "-s", snapshot],
-                               capture_output=True, text=True, timeout=timeout, check=True)
-        for line in check.stdout.splitlines():
-            m = BYTE_ROW.match(line)
-            if m:
-                return int(m.group(1))
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return None
-
-
-def safe_unit_state(jobid: str) -> bool:
-    try:
-        return subprocess.run(["systemctl", "is-active", "--quiet", UNIT.format(jobid)],
-                              timeout=4, check=False).returncode == 0
+        return active_job_ids()
     except (OSError, subprocess.SubprocessError):
-        return False
-
-
+        return set()
 
 
 def nfs_write_counter(repo: str, mountstats: Path = Path("/proc/self/mountstats")) -> int | None:
@@ -196,8 +174,8 @@ def synthesize(job: dict, now: float, last: dict | None, source_size: int | None
                                  else (int(remains * network_rate_ratio) if remains is not None
                                        and network_rate_ratio is not None else None))
     state = job.get("state", "unknown")
-    if state == "running" and not active:
-        state = "stale"
+    if state in RUNNING and not active:
+        state = "interrupted"
     return dict(version=1, id=job["id"], machine=job.get("machine", ""),
                 state=state, attempt=attempt, timestamp=now, started=started,
                 bytes_read=read, uploaded_bytes=uploaded if upload_available else None,
@@ -238,57 +216,46 @@ def publish(uid: int, jobs: list[dict], dest: Path = PUBLIC,
 
 
 def observe(once=False, *, registry=ROOT, dest=PUBLIC, interval=5,
-            measure=measure_snapshot, service=safe_unit_state):
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    size_futures: dict[str, concurrent.futures.Future] = {}
+            service=None):
     history: dict[str, dict] = {}
     network_samples: dict[str, tuple[int, int, float]] = {}
-    try:
-        while True:
-            now = time.time()
-            jobs = all_jobs(registry)[-MAX_JOBS:]
-            visible: dict[int, list[dict]] = {}
-            for doc in jobs:
-                job_id = doc["id"]
-                if doc["state"] in RUNNING and job_id not in size_futures:
-                    try:
-                        snapshot = value_after(doc["command"], "--snapshot")
-                        size_futures[job_id] = pool.submit(measure, snapshot)
-                    except ValueError:
-                        pass
-                future = size_futures.get(job_id)
-                size = future.result() if future and future.done() else None
-                if future and future.done():
-                    # Cache completed size without holding a Future forever.
-                    size_futures[job_id] = future
-                observed = None
-                nfs_ratio = None
-                if doc["state"] in RUNNING:
-                    counter = nfs_write_counter(doc.get("repository", ""))
-                    sample = network_samples.get(job_id)
-                    if counter is not None and sample is None:
-                        network_samples[job_id] = (counter, int(doc.get("bytes_read", 0)), now)
-                    elif counter is not None and sample is not None:
-                        first_counter, first_read, first_time = sample
-                        observed = max(0, counter - first_counter)
-                        delta_read = int(doc.get("bytes_read", 0)) - first_read
-                        if delta_read >= 16 * 1024 * 1024 and now - first_time >= 10:
-                            nfs_ratio = min(4.0, observed / delta_read)
-                current = synthesize(doc, now, history.get(job_id), size,
-                                     service(job_id) if doc["state"] in RUNNING else False,
-                                     network_observed=observed, network_rate_ratio=nfs_ratio)
-                history[job_id] = current
-                visible.setdefault(doc["owner_uid"], []).append(current)
-            machines = machine_live_status()
-            for uid in machines:
-                visible.setdefault(uid, [])
-            for uid, records in visible.items():
-                publish(uid, records, dest, machine=machines.get(uid))
-            if once:
-                break
-            time.sleep(interval)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    while True:
+        now = time.time()
+        jobs = all_jobs(registry)
+        pending = [doc for doc in jobs if doc["state"] in RUNNING]
+        active_ids = (safe_active_jobs() if service is None else
+                      {doc["id"] for doc in pending if service(doc["id"])}) if pending else set()
+        # Keep older active transfers visible even if recent completed jobs fill
+        # the bounded status history. No process spawn per historical job.
+        jobs = sorted(jobs, key=lambda doc: (doc["id"] in active_ids, doc.get("created", 0)))[-MAX_JOBS:]
+        live_ids = {doc["id"] for doc in jobs}
+        history = {key: value for key, value in history.items() if key in live_ids}
+        network_samples = {key: value for key, value in network_samples.items() if key in live_ids}
+        visible: dict[int, list[dict]] = {}
+        for doc in jobs:
+            job_id = doc["id"]
+            active = doc["state"] in RUNNING and job_id in active_ids
+            observed = None
+            if active:
+                counter = nfs_write_counter(doc.get("repository", ""))
+                sample = network_samples.get(job_id)
+                if counter is not None and sample is None:
+                    network_samples[job_id] = (counter, int(doc.get("bytes_read", 0)), now)
+                elif counter is not None and sample is not None:
+                    observed = max(0, counter - sample[0])
+            # The exact send size is unknown without expensive traversal.
+            current = synthesize(doc, now, history.get(job_id), None, active,
+                                 network_observed=observed)
+            history[job_id] = current
+            visible.setdefault(doc["owner_uid"], []).append(current)
+        machines = machine_live_status()
+        for uid in machines:
+            visible.setdefault(uid, [])
+        for uid, records in visible.items():
+            publish(uid, records, dest, machine=machines.get(uid))
+        if once:
+            break
+        time.sleep(interval)
 
 
 if __name__ == "__main__":

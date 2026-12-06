@@ -11,7 +11,9 @@ QString profileIdForEngine(const QString &config, const QString &target, bool ca
 QStringList scheduleInstallerArguments(const QString &config, const QString &target,
                                        const QString &frequency, bool allowLocal, bool cas, const QString &machine = QString(),
                                         const QString &at = QString(), const QStringList &weekdays = {},
-                                        bool catchUp = true, bool powerOffAfterSuccess = false);
+                                        bool catchUp = false, bool powerOffAfterSuccess = false,
+                                        const QString &windowStart = QStringLiteral("00:00"),
+                                        const QString &windowEnd = QStringLiteral("06:00"));
 QString archiveName(const QString &config, unsigned number);
 QStringList sendArguments(const QString &config, unsigned number, const QString &target, bool allowLocal);
 QStringList scheduleArguments(const QString &config, const QString &target, bool allowLocal);

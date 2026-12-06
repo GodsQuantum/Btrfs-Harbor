@@ -41,7 +41,8 @@ private:
     QComboBox *m_frequency;
     QTimeEdit *m_scheduleAt;
     QCheckBox *m_weekdays[7]{};
-    QCheckBox *m_catchUp;
+    QTimeEdit *m_windowStart;
+    QTimeEdit *m_windowEnd;
     QCheckBox *m_independentSend;
     QCheckBox *m_powerOffManual;
     QCheckBox *m_powerOffSchedule;

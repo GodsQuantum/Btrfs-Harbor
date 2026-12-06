@@ -95,7 +95,7 @@ class ScheduleTests(unittest.TestCase):
     def test_frequencies(self):
         for frequency in ("hourly", "daily", "weekly"):
             timer = sched.timer_unit(self.profile, frequency)
-            self.assertIn("Persistent=true", timer)
+            self.assertIn("Persistent=false", timer)
             self.assertIn(f"OnCalendar={frequency}", timer)
         with self.assertRaises(ValueError):
             sched.timer_unit(self.profile, "every 5 seconds")
@@ -106,7 +106,7 @@ class ScheduleTests(unittest.TestCase):
                           weekdays=("Mon", "Wed", "Fri"), catch_up=True)
         timer = sched.timer_unit(p, "weekly")
         self.assertIn("OnCalendar=Mon,Wed,Fri *-*-* 03:45:00", timer)
-        self.assertIn("Persistent=true", timer)
+        self.assertIn("Persistent=false", timer)
         self.assertIn("WakeSystem=false", timer)
         self.assertEqual(sched.Profile.from_dict(p.as_dict()), p)
         hourly = sched.Profile("root", "/mnt/Shared", "hourly", calendar_at="04:17")
@@ -116,6 +116,48 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn("Persistent=false", sched.timer_unit(daily, "daily"))
         with self.assertRaises(ValueError):
             sched.timer_unit(daily, "weekly")
+
+    def test_night_window_and_legacy_profile_migration(self):
+        from datetime import datetime
+        p = sched.Profile("root", "/mnt/Backup", "daily")
+        for hour in (0, 3, 5):
+            self.assertTrue(sched.in_window(p, datetime(2026, 12, 6, hour, 0)))
+        for hour in (6, 9, 23):
+            self.assertFalse(sched.in_window(p, datetime(2026, 12, 6, hour, 0)))
+        custom = sched.Profile("root", "/mnt/Backup", "daily",
+                               window_start="22:00", window_end="04:00")
+        self.assertTrue(sched.in_window(custom, datetime(2026, 12, 6, 23, 0)))
+        self.assertTrue(sched.in_window(custom, datetime(2026, 12, 6, 3, 59)))
+        self.assertFalse(sched.in_window(custom, datetime(2026, 12, 6, 4, 0)))
+        self.assertEqual(sched.Profile.from_dict(custom.as_dict()), custom)
+        with self.assertRaises(ValueError):
+            sched.Profile("root", "/mnt/Backup", "daily",
+                          window_start="03:00", window_end="03:00")
+
+    def test_migration_updates_exact_legacy_units_and_preserves_custom_units(self):
+        from unittest.mock import patch
+        script = "/usr/bin/btrfs-assistant-harbor-schedule"
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, units = Path(tmp)/"profiles", Path(tmp)/"units"
+            files = sched.install_profile(self.profile, conf, units, script)
+            _, service, timer = files
+            legacy_service = sched.service_unit(self.profile, script).replace(
+                "After=network-online.target remote-fs.target\n",
+                "After=network-online.target remote-fs.target\nStartLimitIntervalSec=0\n",
+            ).replace("Restart=no\nNice=10\nIOSchedulingClass=idle\nIOWeight=10\nCPUWeight=25\nKillMode=control-group",
+                      "Restart=on-failure\nRestartSec=60s")
+            service.write_text(legacy_service)
+            timer.write_text(timer.read_text().replace("Persistent=false", "Persistent=true"))
+            with patch.object(sched.subprocess, "run") as run:
+                result = sched.migrate_generated_units(conf, units, script)
+                self.assertEqual(set(result["updated_units"]), {service.name, timer.name})
+                self.assertEqual(sched.migrate_generated_units(conf, units, script)["updated_units"], [])
+                custom = legacy_service + "# local customization\n"
+                service.write_text(custom)
+                result = sched.migrate_generated_units(conf, units, script)
+                self.assertEqual(result["custom_or_missing_units"], [service.name])
+                self.assertEqual(service.read_text(), custom)
+                run.assert_not_called()
 
     def test_schedule_injection_and_untrusted_days_refused(self):
         for at in ("24:00", "02:60", "2:07", "02:30\\nExecStart=/bin/sh",
@@ -138,8 +180,8 @@ class ScheduleTests(unittest.TestCase):
 
     def test_units_have_safe_exec_and_retry(self):
         unit = sched.service_unit(self.profile, "/usr/libexec/btrfs-assistant-harbor/remote_schedule.py")
-        self.assertIn("Restart=on-failure", unit)
-        self.assertIn("RestartSec=60s", unit)
+        self.assertIn("Restart=no", unit)
+        self.assertIn("IOSchedulingClass=idle", unit)
         self.assertIn("NoNewPrivileges=true", unit)
         self.assertNotIn("sh -c", unit)
         self.assertIn(self.profile.profile_id, unit)
@@ -167,7 +209,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(cas.as_dict()["version"], 2)
         self.assertEqual(sched.Profile.from_dict(cas.as_dict()), cas)
         self.assertIn("OnCalendar=daily", sched.timer_unit(cas, "daily"))
-        self.assertIn("Restart=on-failure", sched.service_unit(cas, "/usr/bin/btrfs-assistant-harbor-schedule"))
+        self.assertIn("Restart=no", sched.service_unit(cas, "/usr/bin/btrfs-assistant-harbor-schedule"))
         with self.assertRaises(ValueError):
             sched.Profile("root", "/mnt/Cloud Backup", "daily", False, "cas", 0)
         with self.assertRaises(ValueError):

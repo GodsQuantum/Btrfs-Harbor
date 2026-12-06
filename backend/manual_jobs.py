@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Durable Harbor CAS jobs, supervised by a persistent systemd template.
 
-No job runs during package installation. start is exclusively user-initiated.
-Transfer checkpoints are CAS objects: retry re-reads the Btrfs stream from the
-beginning but does not resend verified already-present chunks to the repository.
-This does NOT claim byte-offset continuation of the Btrfs source stream.
+Manual jobs survive UI closure, not reboot authorization. A lost producer must
+be explicitly restarted; committed CAS objects may be reused, but the Btrfs
+stream is regenerated. A live producer can retry transport operations.
 """
 from __future__ import annotations
 
@@ -35,6 +34,7 @@ PROGRESS = re.compile(r"^HARBOR_PROGRESS_BYTES=(\d+)$")
 UPLOADED = re.compile(r"^HARBOR_PROGRESS_UPLOADED_BYTES=(\d+)$")
 REUSED = re.compile(r"^HARBOR_PROGRESS_REUSED_BYTES=(\d+)$")
 RUNNING = {"queued", "running", "retrying"}
+RESUMABLE = {"interrupted", "failed", "retrying"}
 
 
 def check_id(job_id: str) -> str:
@@ -79,7 +79,7 @@ def load(job_id: str, root: Path = ROOT) -> dict:
         raise ValueError("Untrusted or absent job record")
     doc = json.loads(path.read_text(encoding="utf-8"))
     if (doc.get("version") != 1 or doc.get("id") != job_id or
-        doc.get("state") not in RUNNING | {"completed", "cancelled", "failed"}):
+        doc.get("state") not in RUNNING | RESUMABLE | {"completed", "cancelled"}):
         raise ValueError("Damaged job state")
     if not isinstance(doc.get("command"), list) or doc["command"][:2] != ["harbor-transport", "send"]:
         raise ValueError("Untrusted transport command")
@@ -99,6 +99,72 @@ def all_jobs(root: Path = ROOT) -> list[dict]:
             raise ValueError("Symlinked registry entry forbidden")
         result.append(load(path.stem, root))
     return result
+
+
+def boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def unit_active(job_id: str) -> bool:
+    result = subprocess.run(
+        ["systemctl", "show", UNIT.format(check_id(job_id)),
+         "--property=ActiveState", "--value"],
+        check=True, capture_output=True, text=True, timeout=10)
+    state = result.stdout.strip()
+    if not state:
+        raise RuntimeError("Cannot establish job service state")
+    return state not in {"inactive", "failed"}
+
+
+def active_job_ids() -> set[str]:
+    """Get all active manual service instances with one systemd query."""
+    result = subprocess.run(
+        ["systemctl", "list-units", "--type=service", "--state=active,activating,deactivating,reloading",
+         "--no-legend", "--no-pager", "--plain", "--full", "btrfs-assistant-harbor-job@*.service"],
+        check=True, capture_output=True, text=True, timeout=10)
+    active = set()
+    prefix, suffix = "btrfs-assistant-harbor-job@", ".service"
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        name = fields[0]
+        if name.startswith(prefix) and name.endswith(suffix):
+            job_id = name[len(prefix):-len(suffix)]
+            if ID_RE.fullmatch(job_id):
+                active.add(job_id)
+    return active
+
+
+def displayed_job(doc: dict, active_ids: set[str] | None = None) -> dict:
+    state = doc["state"]
+    if state in RUNNING and not (unit_active(doc["id"]) if active_ids is None else doc["id"] in active_ids):
+        state = "interrupted"
+    return {**doc, "state": state, "archive": recorded_archive(doc)}
+
+
+def job_pending(doc: dict) -> bool:
+    if doc["state"] == "queued" and doc.get("launch_boot") == boot_id():
+        return True
+    return doc["state"] in RUNNING and unit_active(doc["id"])
+
+
+def start_job(doc: dict, root: Path, activate: bool) -> None:
+    path = root / (doc["id"] + ".json")
+    doc["state"] = "queued"
+    doc["launch_boot"] = boot_id()
+    save(path, doc)
+    if activate:
+        try:
+            subprocess.run(["systemctl", "start", UNIT.format(doc["id"])],
+                           check=True, timeout=30)
+        except BaseException:
+            current = load(doc["id"], root)
+            if current["state"] == "queued":
+                current.pop("launch_boot", None)
+                current["state"] = "failed"
+                save(path, current)
+            raise
 
 
 def require_network_repo(repo: str) -> None:
@@ -154,8 +220,14 @@ def verify_committed(doc: dict) -> bool:
     entries = json.loads(raw.stdout)
     if not isinstance(entries, list):
         raise RuntimeError("Invalid repository inventory")
-    if not any(isinstance(item, dict) and item.get("name") == archive for item in entries):
+    matches = [item for item in entries if isinstance(item, dict) and item.get("name") == archive]
+    if not matches:
         return False
+    expected_parent = (value_after(doc["command"], "--parent-archive")
+                       if "--parent-archive" in doc["command"] else None)
+    if (len(matches) != 1 or matches[0].get("source_uuid") != doc["source_uuid"] or
+            matches[0].get("parent_archive") != expected_parent):
+        raise RuntimeError("Committed archive identity differs from original job")
     subprocess.run(
         ["/usr/bin/harbor-transport", "verify-stream", "--repo", doc["repository"],
          "--name", archive], check=True, timeout=7200, env=env)
@@ -207,23 +279,62 @@ def register(config: str, repo: str, machine: str, number: int,
     with lock_file.open("a+b") as lock:
         os.chmod(lock_file, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if any(j["state"] in RUNNING and j.get("repository") == repo and
-               j.get("machine") == machine for j in all_jobs(root)):
+        if any(j.get("repository") == repo and j.get("machine") == machine and
+               job_pending(j) for j in all_jobs(root)):
             raise RuntimeError("A manual backup for this machine is already active")
-        save(root / (doc["id"] + ".json"), doc)
-        if activate:
-            try:
-                subprocess.run(["systemctl", "enable", "--now", UNIT.format(doc["id"])],
-                               check=True, timeout=30)
-            except BaseException:
-                doc["state"] = "failed"
-                save(root / (doc["id"] + ".json"), doc)
-                raise
+        start_job(doc, root, activate)
     return {"id": doc["id"], "state": doc["state"], "archive": recorded_archive(doc)}
 
 
+def resume(job_id: str, *, root: Path = ROOT, activate: bool = True) -> dict:
+    check_store(root)
+    lock_file = root / ".lock"
+    if lock_file.is_symlink():
+        raise ValueError("Unsafe registry lock")
+    with lock_file.open("a+b") as lock:
+        os.chmod(lock_file, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        doc = displayed_job(load(job_id, root))
+        if doc["state"] not in RESUMABLE or unit_active(job_id):
+            raise RuntimeError("Only an inactive interrupted or failed job can be resumed")
+        if any(j["id"] != job_id and j.get("repository") == doc["repository"] and
+               j.get("machine") == doc["machine"] and job_pending(j)
+               for j in all_jobs(root)):
+            raise RuntimeError("Another backup for this machine is active")
+        start_job(doc, root, activate)
+    return {"id": job_id, "state": doc["state"], "archive": recorded_archive(doc)}
+
+
+def migrate_boot_links() -> list[str]:
+    """Disable legacy auto-start links without stopping any running transfer."""
+    result = subprocess.run(
+        ["systemctl", "list-unit-files", "--state=enabled,enabled-runtime",
+         "--no-legend", "--no-pager", "btrfs-assistant-harbor-job@*.service"],
+        check=True, capture_output=True, text=True, timeout=30)
+    changed = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        name = fields[0]
+        prefix, suffix = "btrfs-assistant-harbor-job@", ".service"
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            continue
+        job_id = name[len(prefix):-len(suffix)]
+        if not ID_RE.fullmatch(job_id):
+            continue
+        subprocess.run(["systemctl", "disable", "--no-reload", name],
+                       check=True, timeout=30)
+        changed.append(name)
+    return changed
+
+
 def disable_completed(job_id: str) -> None:
-    subprocess.run(["systemctl", "disable", UNIT.format(job_id)], check=True, timeout=20)
+    # Remove obsolete boot enablement from older packages without stopping a job.
+    try:
+        subprocess.run(["systemctl", "disable", UNIT.format(job_id)], check=False, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Cannot remove legacy boot enablement: {exc}", file=sys.stderr)
 
 
 def runner(job_id: str, *, root: Path = ROOT) -> int:
@@ -233,6 +344,17 @@ def runner(job_id: str, *, root: Path = ROOT) -> int:
     if doc["state"] == "cancelled":
         return 1
     path = root / (job_id + ".json")
+    if doc["state"] != "queued" or doc.get("launch_boot") != boot_id():
+        if doc["state"] in RUNNING:
+            doc["state"] = "interrupted"
+            doc.pop("launch_boot", None)
+            save(path, doc)
+        disable_completed(job_id)
+        return 0
+    # Consume authorization before touching the destination or producer.
+    doc.pop("launch_boot", None)
+    doc["state"] = "running"
+    save(path, doc)
     try:
         require_network_repo(doc["repository"])
         # An interrupted attempt may have committed its CAS manifest just
@@ -281,7 +403,7 @@ def runner(job_id: str, *, root: Path = ROOT) -> int:
         if load(job_id, root)["state"] == "cancelled":
             return 1
         if code != 0:
-            raise RuntimeError(f"CAS send returned {code}; will retry")
+            raise RuntimeError(f"CAS send returned {code}; explicit resume required")
         if not verify_committed(doc):
             raise RuntimeError("CAS command exited successfully without a verified archive")
         doc["state"] = "completed"
@@ -292,10 +414,10 @@ def runner(job_id: str, *, root: Path = ROOT) -> int:
         return 0
     except Exception as exc:
         if load(job_id, root)["state"] != "cancelled":
-            doc["state"] = "retrying"
+            doc["state"] = "interrupted"
             doc["last_error"] = str(exc)[:500]
             save(path, doc)
-        print(f"Harbor service retry: {exc}", file=sys.stderr, flush=True)
+        print(f"Harbor backup interrupted: {exc}", file=sys.stderr, flush=True)
         return 1
 
 
@@ -304,11 +426,13 @@ def cancel(job_id: str, *, root: Path = ROOT, perform_systemd: bool = True) -> d
     if doc["state"] == "completed":
         raise ValueError("Completed archives are immutable")
     doc["state"] = "cancelled"
+    doc.pop("launch_boot", None)
     doc["cancelled_at"] = time.time()
     save(root / (job_id + ".json"), doc)
     if perform_systemd:
-        subprocess.run(["systemctl", "disable", "--now", UNIT.format(job_id)],
+        subprocess.run(["systemctl", "stop", UNIT.format(job_id)],
                        check=True, timeout=30)
+        disable_completed(job_id)
     return {"id": job_id, "state": doc["state"]}
 
 
@@ -320,14 +444,19 @@ def main() -> int:
     start.add_argument("--machine", required=True)
     start.add_argument("--snapper-config", required=True)
     start.add_argument("--snapper-number", type=int, required=True)
-    for name in ("run", "cancel", "status"):
+    for name in ("run", "resume", "cancel", "status"):
         sub.add_parser(name).add_argument("--id", required=True)
     sub.add_parser("list")
     sub.add_parser("cancel-all")
+    sub.add_parser("migrate")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Only the authenticated privileged Harbor backend may manage jobs")
-    if args.action == "start":
+    if args.action == "migrate":
+        if "PKEXEC_UID" in os.environ:
+            parser.error("System migration is reserved to the package administrator")
+        print(json.dumps({"disabled_legacy_links": migrate_boot_links()}))
+    elif args.action == "start":
         uid = os.environ.get("PKEXEC_UID", "")
         if not uid.isdecimal():
             parser.error("Missing original non-root UID from polkit")
@@ -336,21 +465,25 @@ def main() -> int:
         print(json.dumps(output))
     elif args.action == "run":
         return runner(check_id(args.id))
-    elif args.action in ("cancel", "status", "list", "cancel-all"):
+    elif args.action in ("resume", "cancel", "status", "list", "cancel-all"):
         desktop_uid = os.environ.get("PKEXEC_UID", "")
         if not desktop_uid.isdecimal() or not 1 <= int(desktop_uid) <= 65534:
             parser.error("Authenticated original desktop UID required")
         uid = int(desktop_uid)
-        if args.action in ("cancel", "status"):
+        if args.action in ("resume", "cancel", "status"):
             doc = load(check_id(args.id))
             if doc["owner_uid"] != uid:
                 parser.error("Job belongs to another desktop user")
-            print(json.dumps(cancel(args.id) if args.action == "cancel" else doc))
+            result = (cancel(args.id) if args.action == "cancel" else
+                      resume(args.id) if args.action == "resume" else displayed_job(doc))
+            print(json.dumps(result))
         elif args.action == "list":
-            print(json.dumps([x for x in all_jobs() if x["owner_uid"] == uid]))
+            jobs = [x for x in all_jobs() if x["owner_uid"] == uid]
+            active = active_job_ids() if any(x["state"] in RUNNING for x in jobs) else set()
+            print(json.dumps([displayed_job(x, active) for x in jobs]))
         else:
             changed = [cancel(x["id"]) for x in all_jobs()
-                       if x["owner_uid"] == uid and x["state"] in RUNNING]
+                       if x["owner_uid"] == uid and x["state"] in RUNNING and unit_active(x["id"])]
             print(json.dumps(changed))
     return 0
 

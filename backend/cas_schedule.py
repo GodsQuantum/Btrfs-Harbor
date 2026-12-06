@@ -60,6 +60,15 @@ def snapshot_uuid(path: Path) -> str:
             return str(parsed)
     raise RuntimeError("Snapshot UUID cannot be established safely")
 
+def cas_environment(profile):
+    """Use the authenticated backup owner's filesystem identity for CAS access."""
+    env = os.environ.copy()
+    uid = getattr(profile, "owner_uid", None)
+    if type(uid) is int and uid > 0:
+        env["PKEXEC_UID"] = str(uid)
+    return env
+
+
 def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
                selected_number: int | None = None) -> list[str] | None:
     snapshots = subprocess.run([snapper_bin, "--jsonout", "-c", profile.config,
@@ -78,7 +87,8 @@ def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
     latest_num, latest_path = available[0]
     name = f"snap-{profile.config}-{latest_num}"
     inventory = subprocess.run([cas_bin, "list", "--repo", profile.target],
-                               capture_output=True, text=True, timeout=45, check=True)
+                               capture_output=True, text=True, timeout=45, check=True,
+                               env=cas_environment(profile))
     archives = json.loads(inventory.stdout)
     if not isinstance(archives, list):
         raise RuntimeError("CAS inventory is not a JSON list")
@@ -112,7 +122,7 @@ def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
         # A manifest alone does not establish validity; never silently skip
         # a corrupted backup and call the schedule successful.
         subprocess.run([cas_bin, "verify-stream", "--repo", profile.target,
-                        "--name", name], check=True)
+                        "--name", name], check=True, env=cas_environment(profile))
         return None
     argv = [cas_bin, "send", "--repo", profile.target, "--name", name,
             "--snapshot", str(latest_path), "--experimental", "--retries", "8"]
@@ -143,7 +153,7 @@ def build_send(profile, snapper_bin="snapper", cas_bin="harbor-transport",
         # An inventory entry alone is not enough. Reject damaged ancestors
         # rather than creating an incremental archive with an unusable base.
         subprocess.run([cas_bin, "verify-stream", "--repo", profile.target,
-                        "--name", parent_archive], check=True)
+                        "--name", parent_archive], check=True, env=cas_environment(profile))
         argv.extend(["--parent", str(path),
                      "--parent-archive", parent_archive])
     if profile.allow_local:
@@ -168,7 +178,7 @@ def build_machine_send(profile, available: list[tuple[int, Path]], archives: lis
     if completed:
         name = max(item["name"] for item in completed)
         subprocess.run([cas_bin, "verify-stream", "--repo", profile.target,
-                        "--name", name], check=True)
+                        "--name", name], check=True, env=cas_environment(profile))
         return None
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     basename = f"snap-{profile.config}-{latest_num}-{timestamp}-{uuid.uuid4().hex}"
@@ -176,15 +186,17 @@ def build_machine_send(profile, available: list[tuple[int, Path]], archives: lis
             "--name", basename, "--machine", machine,
             "--snapshot", str(latest_path), "--experimental", "--retries", "8"]
     for number, path in available[1:]:
-        expected = snapshot_uuid(path)
         candidates = [item for item in saved
-                      if item["name"].startswith(prefix + str(number) + "-")
-                      and item.get("source_uuid") == expected]
+                      if item["name"].startswith(prefix + str(number) + "-")]
+        if not candidates:
+            continue
+        expected = snapshot_uuid(path)
+        candidates = [item for item in candidates if item.get("source_uuid") == expected]
         if not candidates:
             continue
         parent = max(item["name"] for item in candidates)
         subprocess.run([cas_bin, "verify-stream", "--repo", profile.target,
-                        "--name", parent], check=True)
+                        "--name", parent], check=True, env=cas_environment(profile))
         argv.extend(["--parent", str(path), "--parent-archive", parent])
         break
     if profile.allow_local:
@@ -197,8 +209,7 @@ def run_cas_profile(profile) -> int:
     args = build_send(profile)
     if args is None:
         return 0
-    env = os.environ.copy()
-    env["PKEXEC_UID"] = str(profile.owner_uid)
+    env = cas_environment(profile)
     # A multi-hundred-GiB full backup or checksum verification can exceed
     # two hours. The systemd oneshot unit owns job cancellation, and Harbor
     # enforces network retries and repository locks independently.

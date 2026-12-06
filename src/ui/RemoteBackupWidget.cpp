@@ -48,7 +48,7 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
       m_machineName(new QLineEdit(this)),
       m_staging(new QLineEdit(this)), m_frequency(new QComboBox(this)),
       m_scheduleAt(new QTimeEdit(this)),
-      m_catchUp(new QCheckBox(tr("Catch up missed backups after startup"), this)),
+      m_windowStart(new QTimeEdit(this)), m_windowEnd(new QTimeEdit(this)),
       m_independentSend(new QCheckBox(tr("Continue backup after closing Harbor (systemd)"), this)),
       m_powerOffManual(new QCheckBox(tr("Shut down this computer when this backup completes successfully"), this)),
       m_powerOffSchedule(new QCheckBox(tr("Shut down after each successful scheduled backup"), this)),
@@ -133,9 +133,7 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
     // Reuse the user's existing repository across sessions. This only remembers
     // a path; it never creates a directory or bypasses mounted-network checks.
     const QString savedTarget = harborSettings.value(QStringLiteral("remote/targetPath"), QString()).toString();
-    const QString existingPegasusRepo = QStringLiteral("/mnt/Cloud9/backup-local/Workstations");
-    m_target->setText(!savedTarget.isEmpty() ? QDir::cleanPath(savedTarget)
-        : QFileInfo::exists(existingPegasusRepo) ? existingPegasusRepo : QString());
+    m_target->setText(savedTarget.isEmpty() ? QString() : QDir::cleanPath(savedTarget));
     connect(m_target, &QLineEdit::editingFinished, this, [this] {
         const QString path = m_target->text();
         if (path.startsWith(QLatin1Char('/')))
@@ -185,8 +183,19 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
         });
     }
     form->addRow(tr("Weekly days"), daysRow);
-    m_catchUp->setChecked(harborSettings.value(QStringLiteral("remote/catchUp"), true).toBool());
-    form->addRow(QString(), m_catchUp);
+    for (auto *edit : {m_windowStart, m_windowEnd})
+        edit->setDisplayFormat(QStringLiteral("HH:mm"));
+    m_windowStart->setTime(QTime::fromString(harborSettings.value(
+        QStringLiteral("remote/windowStart"), QStringLiteral("00:00")).toString(), QStringLiteral("HH:mm")));
+    m_windowEnd->setTime(QTime::fromString(harborSettings.value(
+        QStringLiteral("remote/windowEnd"), QStringLiteral("06:00")).toString(), QStringLiteral("HH:mm")));
+    m_windowStart->setObjectName(QStringLiteral("harborBackupWindowStart"));
+    m_windowEnd->setObjectName(QStringLiteral("harborBackupWindowEnd"));
+    form->addRow(tr("Backup window starts"), m_windowStart);
+    form->addRow(tr("Backup window ends"), m_windowEnd);
+    auto *windowNote = new QLabel(tr("Missed scheduled backups are skipped. Manual backups can start at any time."), this);
+    windowNote->setWordWrap(true);
+    form->addRow(QString(), windowNote);
     m_independentSend->setChecked(harborSettings.value(
         QStringLiteral("remote/independentSend"), true).toBool());
     form->addRow(QString(), m_independentSend);
@@ -217,9 +226,13 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
         QSettings p(QStringLiteral("BtrfsAssistantHarbor"), QStringLiteral("Harbor"));
         p.setValue(QStringLiteral("remote/calendarAt"), m_scheduleAt->time().toString(QStringLiteral("HH:mm")));
     });
-    connect(m_catchUp, &QCheckBox::toggled, this, [](bool on) {
+    connect(m_windowStart, &QTimeEdit::timeChanged, this, [](const QTime &time) {
         QSettings p(QStringLiteral("BtrfsAssistantHarbor"), QStringLiteral("Harbor"));
-        p.setValue(QStringLiteral("remote/catchUp"), on);
+        p.setValue(QStringLiteral("remote/windowStart"), time.toString(QStringLiteral("HH:mm")));
+    });
+    connect(m_windowEnd, &QTimeEdit::timeChanged, this, [](const QTime &time) {
+        QSettings p(QStringLiteral("BtrfsAssistantHarbor"), QStringLiteral("Harbor"));
+        p.setValue(QStringLiteral("remote/windowEnd"), time.toString(QStringLiteral("HH:mm")));
     });
     connect(m_independentSend, &QCheckBox::toggled, this, [](bool on) {
         QSettings p(QStringLiteral("BtrfsAssistantHarbor"), QStringLiteral("Harbor"));
@@ -323,8 +336,8 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
     connect(m_configs, &QComboBox::currentTextChanged, this, [this] { refreshSnapshots(); });
     connect(m_backend, &QComboBox::currentIndexChanged, this, [this, resume, interrupted, initCas, prune, sweepOrphans] {
         const bool cas = isCasMode();
-        resume->setEnabled(!cas);
-        interrupted->setEnabled(!cas);
+        resume->setEnabled(true);
+        interrupted->setEnabled(true);
         initCas->setEnabled(cas);
         prune->setEnabled(cas);
         sweepOrphans->setEnabled(cas);
@@ -383,7 +396,7 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
                 }
                 if (QMessageBox::question(this, tr("Start background backup"),
                     tr("Harbor will select a verified CAS parent automatically. The systemd backup "
-                       "continues if the window closes and can be resumed after a restart. Start now?"))
+                       "continues if the window closes. After a restart, resume it explicitly. Start now?"))
                        == QMessageBox::Yes) {
                     const QStringList params{
                         QStringLiteral("start"), QStringLiteral("--repo"), m_target->text(),
@@ -528,6 +541,22 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
     connect(resume, &QPushButton::clicked, this, [this] {
         const auto *item = m_archives->currentItem();
         const QString transferId = item != nullptr ? item->data(Qt::UserRole + 1).toString() : QString();
+        if (isCasMode()) {
+            if (item == nullptr || item->data(Qt::UserRole + 3).toString() != QLatin1String("manual-cas")
+                || QUuid::fromString(transferId).isNull()) {
+                QMessageBox::warning(this, tr("No resumable transfer"),
+                    tr("Open Interrupted transfers, then select a valid partial checkpoint."));
+                return;
+            }
+            if (QMessageBox::question(this, tr("Resume CAS backup"),
+                tr("Resume this interrupted job? If its Btrfs producer stopped, the source must be read again. "
+                   "Verified CAS chunks will be reused."))
+                == QMessageBox::Yes) {
+                launch({QStringLiteral("resume"), QStringLiteral("--id"), transferId},
+                       QStringLiteral("manual-job-resume"), QStringLiteral("btrfs-assistant-harbor-job"));
+            }
+            return;
+        }
         const QString archive = selectedArchive();
         const auto arguments = HarborRemote::resumeArguments(
             m_target->text(), archive, transferId, m_allowLocal->isChecked());
@@ -555,9 +584,11 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
             m_configs->currentText(), m_target->text(), m_frequency->currentData().toString(),
             m_allowLocal->isChecked(), isCasMode(), isCasMode() ? m_machineName->text() : QString(),
             m_scheduleAt->time().toString(QStringLiteral("HH:mm")), days,
-            m_catchUp->isChecked(), m_powerOffSchedule->isChecked());
+            false, m_powerOffSchedule->isChecked(),
+            m_windowStart->time().toString(QStringLiteral("HH:mm")),
+            m_windowEnd->time().toString(QStringLiteral("HH:mm")));
         if (args.isEmpty()) {
-            QMessageBox::warning(this, tr("Invalid schedule"), tr("Choose a valid Snapper config, destination and frequency."));
+            QMessageBox::warning(this, tr("Invalid schedule"), tr("Choose a valid Snapper config, destination, frequency and backup window."));
             return;
         }
         if (QMessageBox::question(this, tr("Install systemd timer"),
@@ -740,6 +771,7 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
         if (!json.isArray()) return;
         m_activeJobId.clear();
         QJsonObject newest;
+        QJsonObject activeJob;
         for (const auto &value : json.array()) {
             if (!value.isObject()) continue;
             const auto obj = value.toObject();
@@ -748,9 +780,13 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
             if (newest.isEmpty() || obj.value(QStringLiteral("created")).toDouble() >
                                      newest.value(QStringLiteral("created")).toDouble()) newest = obj;
             const auto state = obj.value(QStringLiteral("state")).toString();
-            if (state == QLatin1String("running") || state == QLatin1String("queued") ||
-                state == QLatin1String("retrying")) m_activeJobId = obj.value(QStringLiteral("id")).toString();
+            if ((state == QLatin1String("running") || state == QLatin1String("queued") ||
+                 state == QLatin1String("retrying")) &&
+                (activeJob.isEmpty() || obj.value(QStringLiteral("created")).toDouble() >
+                                        activeJob.value(QStringLiteral("created")).toDouble()))
+                activeJob = obj;
         }
+        m_activeJobId = activeJob.value(QStringLiteral("id")).toString();
         const QJsonObject estimate = m_activeJobId.isEmpty()
             ? QJsonObject{} : HarborProgress::active(m_activeJobId);
         const QJsonObject machine = estimate.isEmpty() ? HarborProgress::machine() : QJsonObject{};
@@ -780,9 +816,9 @@ RemoteBackupWidget::RemoteBackupWidget(Snapper *snapper, QWidget *parent)
             m_cancel->setEnabled(m_process->state() == QProcess::NotRunning);
             m_send->setEnabled(false);
             m_state->setText(tr("Background backup: %1 — %2 bytes read")
-                .arg(newest.value(QStringLiteral("state")).toString())
+                .arg(activeJob.value(QStringLiteral("state")).toString())
                 .arg(QString::number(static_cast<qulonglong>(
-                    newest.value(QStringLiteral("bytes_read")).toDouble()))));
+                    activeJob.value(QStringLiteral("bytes_read")).toDouble()))));
         } else if (machine.isEmpty() && !newest.isEmpty() &&
                    m_process->state() == QProcess::NotRunning) {
             m_send->setEnabled(true);
@@ -909,6 +945,11 @@ void RemoteBackupWidget::listArchives()
 
 void RemoteBackupWidget::listTransfers()
 {
+    if (isCasMode()) {
+        launch({QStringLiteral("list")}, QStringLiteral("list-manual-transfers"),
+               QStringLiteral("btrfs-assistant-harbor-job"));
+        return;
+    }
     const auto arguments = HarborRemote::transfersArguments(m_target->text());
     if (arguments.isEmpty()) {
         QMessageBox::warning(this, tr("Invalid destination"), tr("Choose an absolute backup directory."));
@@ -1304,6 +1345,37 @@ void RemoteBackupWidget::actionFinished(int code, QProcess::ExitStatus status)
             auto *item = new QListWidgetItem(name, m_archives);
             item->setData(Qt::UserRole, name);
         }
+    }
+    if (m_purpose == QLatin1String("list-manual-transfers")) {
+        if (m_requestRevision != m_contextRevision ||
+            !HarborRemote::selectionContextMatches(m_requestRepo, m_requestMachine, m_requestCas,
+                                                    m_target->text(), m_machineName->text(), isCasMode()))
+            return;
+        QJsonParseError error{};
+        const auto doc = QJsonDocument::fromJson(m_stdout, &error);
+        if (error.error != QJsonParseError::NoError || !doc.isArray()) {
+            appendOutput(tr("Checkpoint inventory is invalid; no selection was changed."));
+            return;
+        }
+        m_archives->clear();
+        for (const auto &value : doc.array()) {
+            const auto obj = value.toObject();
+            if (obj.value(QStringLiteral("repository")).toString() != m_target->text() ||
+                obj.value(QStringLiteral("machine")).toString() != m_machineName->text()) continue;
+            const auto state = obj.value(QStringLiteral("state")).toString();
+            if (state != QLatin1String("interrupted") && state != QLatin1String("failed")) continue;
+            const auto id = obj.value(QStringLiteral("id")).toString();
+            const auto name = obj.value(QStringLiteral("archive")).toString();
+            if (name.isEmpty() || QUuid::fromString(id).isNull()) continue;
+            auto *item = new QListWidgetItem(tr("%1 — interrupted (attempts: %2)").arg(name)
+                .arg(obj.value(QStringLiteral("attempts")).toInt()), m_archives);
+            // No archive role: verify/prune/restore must never target a partial job.
+            item->setData(Qt::UserRole + 1, id);
+            item->setData(Qt::UserRole + 3, QStringLiteral("manual-cas"));
+        }
+        if (m_archives->count() == 0)
+            appendOutput(tr("No interrupted CAS jobs for this machine and destination."));
+        return;
     }
     if (m_purpose == QLatin1String("list-transfers")) {
         if (m_requestRevision != m_contextRevision ||
